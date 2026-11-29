@@ -37,7 +37,7 @@ LLM 之前调用它。相同输入必得相同输出,每个字符的去向都有
 ## Quick start / 快速开始
 
 ```bash
-pip install ctxtrim        # or: pip install git+https://github.com/ctxtrim/ctxtrim
+pip install ctxtrim        # or: pip install git+https://github.com/jsk-hash/ctxtrim.git
 ```
 
 ```bash

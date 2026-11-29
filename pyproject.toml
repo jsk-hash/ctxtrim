@@ -35,8 +35,8 @@ dev = []
 ctxtrim = "ctxtrim.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/ctxtrim/ctxtrim"
-Issues = "https://github.com/ctxtrim/ctxtrim/issues"
+Homepage = "https://github.com/jsk-hash/ctxtrim"
+Issues = "https://github.com/jsk-hash/ctxtrim/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

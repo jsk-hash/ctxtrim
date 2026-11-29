@@ -1,6 +1,6 @@
 # ctxtrim 语言选型评估(2026-11-29,基于 1089 仓库语言统计)
 
-> 数据源:[github-survey/report.md 第四节](../../../github-survey/report.md)(star>30k、近 6 个月活跃的 1089 个仓库,语言维度为本次升级新增)。
+> 数据源:[github-survey/report.md 第四节](../../iLearn/github-survey/report.md)(本地相对路径;项目已于 2026-11-29 迁移至 D:\2026-Zcode\ctxtrim)(star>30k、近 6 个月活跃的 1089 个仓库,语言维度为本次升级新增)。
 > 结论先行:**不调整,维持 Python 为主线**;TypeScript 移植作为远期独立包选项;不做 Rust/Go 重写。
 
 ## 一、数据
