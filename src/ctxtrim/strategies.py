@@ -3,14 +3,21 @@
 Every strategy is a pure function: same input -> same output. No LLM calls,
 no network, no global state. Each strategy reports the characters it saved
 so callers can show an exact, per-rule trail.
+
+Strategies come in two kinds:
+
+* text-level: regex/parse over the whole text (ansi, blob, json, url, head_tail)
+* line-level: share ONE split("\\n")/join per compress() run (dedupe, ws,
+  prefix, stack, test, diff) — the pipeline never re-splits between them.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Pattern, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Tuple
 
 # ---------------------------------------------------------------- data types
 
@@ -67,12 +74,29 @@ def _short_sha(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-# ---------------------------------------------------------------- strategies
-# Each strategy: f(text, ctx) -> (text, note or ""). Applied in order; each
-# may inspect ctx["profile"]/ctx["budget"]. All must be deterministic.
+# ------------------------------------------------------------- text strategies
+# signature: f(text, ctx) -> (text, note).  "" note means "did not apply".
 
 
-# --- 1. blob placeholders: giant base64/hex/data-URI payloads -> digest line
+# --- ansi/osc escape stripping: color codes are the #1 reason identical log
+# lines fail to dedupe. Lossless (presentation-only). Skipped entirely when
+# the text has no ESC byte.
+_CSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ESC2_RE = re.compile(r"\x1b[@-Z\\-_]")
+
+
+def _ansi_strip(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    if "\x1b" not in text:
+        return text, ""
+    hits = len(_CSI_RE.findall(text)) + len(_OSC_RE.findall(text)) + len(_ESC2_RE.findall(text))
+    out = _ESC2_RE.sub("", _OSC_RE.sub("", _CSI_RE.sub("", text)))
+    if out == text:
+        return text, ""
+    return out, "stripped {} ANSI escape sequence(s)".format(hits)
+
+
+# --- blob placeholders: giant base64/hex/data-URI payloads -> digest line
 # threshold kept deliberately high (1200+) to avoid false positives on long
 # URLs / paths / repeated words; data URIs are distinctive at any length.
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}|[a-fA-F0-9]{1200,}")
@@ -88,13 +112,19 @@ def _blob_placeholder(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
         payload = m.group(0)
         return _marker("blob", "{} chars sha256={}".format(len(payload), _short_sha(payload)))
 
-    text2 = _DATAURI_RE.sub(sub, text)
-    text2 = _BLOB_RE.sub(sub, text2)
-    note = "{} blob(s) replaced by sha256 digest".format(hits) if hits else ""
-    return text2, note
+    text2 = text
+    if "data:" in text:
+        text2 = _DATAURI_RE.sub(sub, text2)
+    if len(text2) >= 1200:  # shorter texts cannot match either blob pattern
+        text2 = _BLOB_RE.sub(sub, text2)
+    if hits == 0:
+        return text, ""
+    return text2, "{} blob(s) replaced by sha256 digest".format(hits)
 
 
-# --- 2. JSON compaction: drop empty fields, shrink long values/arrays
+# --- JSON compaction: drop empty fields, shrink long values/arrays.
+# Handles one full document, or NDJSON (one JSON value per line) as a
+# fallback for streaming tool output.
 _ARRAY_KEEP = 10          # keep first/last N items of long arrays
 _VALUE_TRUNCATE = 1600    # max chars kept of any single string value
 
@@ -139,24 +169,137 @@ def _compact_json(node: Any) -> Tuple[Any, int]:
     return node, saved
 
 
+def _parse_maybe(v: str) -> Optional[Any]:
+    s = v.strip()
+    if s[:1] not in ("{", "["):
+        return None
+    try:
+        return json.loads(s)
+    except ValueError:
+        return None
+
+
+def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
+    """Compact NDJSON (one JSON value per line). Returns
+    (out_text, lines_compacted, total_lines) or None when the text is not
+    NDJSON-ish (>=3 non-blank lines, >=80% parse as JSON)."""
+    lines = [ln for ln in text.split("\n")]
+    nonblank = [ln for ln in lines if ln.strip()]
+    if len(nonblank) < 3:
+        return None
+    parsed = [(i, _parse_maybe(ln)) for i, ln in enumerate(lines)]
+    good = [p for p in parsed if p[1] is not None]
+    if len(good) < 0.8 * len(nonblank):
+        return None
+    out_lines: List[str] = []
+    compacted = 0
+    for i, node in parsed:
+        if node is None:
+            out_lines.append(lines[i])
+            continue
+        compact, saved = _compact_json(node)
+        if saved <= 0:
+            out_lines.append(lines[i])
+            continue
+        compacted += 1
+        out_lines.append(json.dumps(compact, ensure_ascii=False,
+                                    separators=(",", ":")))
+    if compacted == 0:
+        return None
+    return "\n".join(out_lines), compacted, len(good)
+
+
 def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     stripped = text.strip()
-    if not (stripped.startswith("{") or stripped.startswith("[")):
-        return text, ""
-    try:
-        node = json.loads(text)
-    except ValueError:
-        return text, ""
-    compact, saved = _compact_json(node)
-    if saved <= 0:
-        return text, ""
-    out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
-    return out, "JSON compacted (empty fields dropped, arrays/values trimmed)"
+    if stripped[:1] in ("{", "["):
+        try:
+            node = json.loads(text)
+        except ValueError:
+            node = None
+        if node is not None:
+            compact, saved = _compact_json(node)
+            if saved > 0:
+                out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+                return out, "JSON compacted (empty fields dropped, arrays/values trimmed)"
+            return text, ""
+    nd = _compact_ndjson(text)
+    if nd is not None:
+        out, compacted, total = nd
+        return out, "NDJSON compacted ({}/{} JSON lines)".format(compacted, total)
+    return text, ""
 
 
-# --- 3. log dedupe: collapse consecutive identical lines
-def _log_dedupe(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
-    lines = text.split("\n")
+# --- URL tracking-parameter strip: only long URLs (>=80 chars) that carry
+# known tracking params are touched; short/functional URLs stay byte-identical.
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+_TRACKING_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "dclid",
+    "twclid", "igshid", "mc_cid", "mc_eid", "yclid", "spm", "_hsenc", "_hsmi",
+    "vero_id", "ref", "ref_src", "ref_url", "irclickid", "si", "trk",
+})
+
+
+def _clean_url(url: str) -> str:
+    if len(url) < 80:
+        return url
+    idx = url.find("?")
+    if idx < 0:
+        return url
+    frag = url.find("#", idx)
+    end = frag if frag >= 0 else len(url)
+    head, query, tail = url[:idx + 1], url[idx + 1:end], url[end:]
+    params = [p for p in query.split("&") if p]
+    kept = [p for p in params if p.split("=", 1)[0].lower() not in _TRACKING_PARAMS]
+    if len(kept) == len(params):
+        return url
+    if not kept:
+        return url[:idx] + tail
+    return head + "&".join(kept) + tail
+
+
+def _url_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    if "://" not in text or "?" not in text:
+        return text, ""
+    hits = 0
+
+    def sub(m: "re.Match[str]") -> str:  # type: ignore[name-defined]
+        nonlocal hits
+        url = m.group(0)
+        cleaned = _clean_url(url)
+        if cleaned != url:
+            hits += 1
+        return cleaned
+
+    out = _URL_RE.sub(sub, text)
+    if hits == 0:
+        return text, ""
+    return out, "stripped tracking params from {} URL(s)".format(hits)
+
+
+# --- head/tail truncate (lossy; only when a budget is set and still over)
+def _head_tail(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    budget = ctx.get("budget")
+    if not budget or len(text) <= budget:
+        return text, ""
+    keep = max(budget - 64, 0)  # room for the marker line
+    head = int(keep * 0.7)
+    tail = keep - head
+    elided = len(text) - keep
+    out = (text[:head] + "\n" + _marker("elided", "{} chars (head/tail kept)".format(elided))
+           + "\n" + (text[-tail:] if tail else ""))
+    return out, "truncated to budget ({} -> {})".format(len(text), len(out))
+
+
+# ------------------------------------------------------------- line strategies
+# signature: f(lines, ctx) -> (lines, note).  Must return the SAME list object
+# when nothing changed (the pipeline uses identity to detect no-ops).
+
+
+# --- log dedupe: collapse consecutive identical lines
+def _log_dedupe(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    if len(lines) < 3:
+        return lines, ""
     out: List[str] = []
     saved_lines = 0
     i = 0
@@ -174,38 +317,187 @@ def _log_dedupe(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             out.extend(lines[i:j])
         i = j
     if saved_lines == 0:
-        return text, ""
-    note = "collapsed {} duplicated line(s)".format(saved_lines)
-    return "\n".join(out), note
+        return lines, ""
+    return out, "collapsed {} duplicated line(s)".format(saved_lines)
 
 
-# --- 4. whitespace normalize: trailing spaces, blank runs, common indent
+# --- whitespace normalize: trailing spaces, blank runs, common indent
 _BLANK_RUN = re.compile(r"\n{4,}")
 
 
-def _ws_normalize(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
-    before = len(text)
-    if text.startswith("﻿"):
-        text = text[1:]
-    lines = [ln.rstrip() for ln in text.split("\n")]
+def _ws_normalize(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    if not lines:
+        return lines, ""
+    work = lines
+    if work[0].startswith("\ufeff"):
+        work = list(work)
+        work[0] = work[0][1:]
+    # trailing spaces
+    changed_ws = False
+    rstripped = [ln.rstrip() for ln in work]
+    if rstripped != work:
+        changed_ws = True
+        work = rstripped
     # dedent common indentation (only when every non-blank line shares it)
-    indents = [len(ln) - len(ln.lstrip(" ")) for ln in lines if ln.strip()]
+    indents = [len(ln) - len(ln.lstrip(" ")) for ln in work if ln.strip()]
     if len(indents) >= 4 and min(indents) > 0:
         common = min(indents)
-        lines = [ln[common:] if ln.strip() else ln for ln in lines]
-    out = "\n".join(lines)
-    out = _BLANK_RUN.sub("\n\n\n", out)
-    after = len(out)
-    if before - after <= 0:
-        return text, ""
-    return out, "normalized whitespace ({} chars)".format(before - after)
+        work = [ln[common:] if ln.strip() else ln for ln in work]
+        changed_ws = True
+    # collapse blank-line runs (works on the joined text for exact parity
+    # with the old single-regex behavior, then re-splits)
+    joined = "\n".join(work)
+    out = _BLANK_RUN.sub("\n\n\n", joined)
+    if out == joined and not changed_ws:
+        return lines, ""
+    final = out.split("\n")
+    if final == lines:
+        return lines, ""
+    saved = sum(len(ln) for ln in lines) + len(lines) - 1 - (sum(len(ln) for ln in final)
+                                                             + len(final) - 1)
+    if saved <= 0:
+        return lines, ""
+    return final, "normalized whitespace ({} chars)".format(saved)
 
 
-# --- 5. diff context collapse: long runs of unchanged diff lines
-def _diff_collapse(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
-    lines = text.split("\n")
+# --- prefix trim: strip a long identical leading token-prefix (timestamps,
+# logger names) repeated on >=80% of non-blank lines. The removed prefix is
+# recorded once in a marker line, so nothing is silently lost.
+def _prefix_trim(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    nonblank = [ln for ln in lines if ln.strip()]
+    n = len(nonblank)
+    if n < 4:
+        return lines, ""
+    chosen_k = 0
+    chosen_val = ""
+    import_floor = -(-n * 4 // 5)  # ceil(0.8 * n), integer-exact
+    for k in (1, 2, 3):
+        counter: Counter = Counter()
+        ok = True
+        for ln in nonblank:
+            toks = ln.split()
+            if len(toks) < k:
+                ok = False
+                break
+            counter[" ".join(toks[:k])] += 1
+        if not ok or not counter:
+            continue
+        val, cnt = counter.most_common(1)[0]
+        if cnt >= import_floor and len(val) >= 12:
+            chosen_k, chosen_val = k, val
+    if chosen_k == 0:
+        return lines, ""
+    plen = len(chosen_val) + 1
+    val_toks = chosen_val.split()
+    hits = 0
+    out: List[str] = []
+    for ln in lines:
+        if ln.strip() and ln.split()[:chosen_k] == val_toks:
+            if ln.startswith(chosen_val + " "):
+                out.append(ln[plen:])
+                hits += 1
+                continue
+            if ln == chosen_val:
+                out.append("")
+                hits += 1
+                continue
+        out.append(ln)
+    if hits < import_floor:
+        return lines, ""
+    shown = chosen_val[:40]
+    out.insert(0, _marker("prefix", "stripped {!r} from {} lines".format(shown, hits)))
+    return out, "stripped repeated prefix {!r} from {} line(s)".format(shown, hits)
+
+
+# --- stack collapse: deep tracebacks keep their first/last frames only
+_FRAME_RE = re.compile(r'^\s+File "[^"]+", line \d+|^\s+at\s+\S|^\s+\d+:\s|\t+at\s')
+
+
+def _stack_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    if len(lines) < 10:
+        return lines, ""
+    out: List[str] = []
+    saved = 0
+    run: List[str] = []
+
+    def flush() -> None:
+        nonlocal saved
+        if len(run) >= 10:
+            out.extend(run[:3])
+            out.append(_marker("stack", "{} frame(s) elided".format(len(run) - 6)))
+            out.extend(run[-3:])
+            saved += len(run) - 6
+        else:
+            out.extend(run)
+        del run[:]
+
+    for ln in lines:
+        if _FRAME_RE.match(ln):
+            run.append(ln)
+        else:
+            flush()
+            out.append(ln)
+    flush()
+    if saved == 0:
+        return lines, ""
+    return out, "collapsed {} deep stack frame(s)".format(saved)
+
+
+# --- test-runner collapse: dense passing-test streams keep shape, lose bulk.
+# FAIL/ERROR lines are never collapsed (they are what you came for).
+_PASSISH_RE = re.compile(
+    r"^(?:=== RUN |--- PASS: |PASS\s|PASS:|PASS\b|\[?PASS\]?\s|ok\s{1,4}\S|✓|✔)"
+    r"|\bPASSED\b|\.\.\. ok$|^\d+\.\d+s\s+ok\b|\[\s*\d+%\]\s*$")
+_FAILISH_RE = re.compile(r"--- FAIL: |\bFAIL(?:ED|URE)?\b|\bERROR\b|✗|✘|panic:")
+
+
+def _is_passish(ln: str) -> bool:
+    if _FAILISH_RE.search(ln):
+        return False
+    return bool(_PASSISH_RE.search(ln))
+
+
+def _test_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    if len(lines) < 12:
+        return lines, ""
+    out: List[str] = []
+    run: List[str] = []
+    saved_runs = 0
+    saved_lines = 0
+
+    def flush() -> None:
+        nonlocal saved_runs, saved_lines
+        if len(run) >= 10:
+            passing = sum(1 for ln in run if _is_passish(ln))
+            failing = sum(1 for ln in run if _FAILISH_RE.search(ln))
+            if failing == 0 and passing >= 0.6 * len(run):
+                out.extend(run[:2])
+                out.append(_marker("test-run", "{} test line(s) elided, {} passing".format(
+                    len(run) - 3, passing)))
+                out.append(run[-1])
+                saved_runs += 1
+                saved_lines += len(run) - 3
+                del run[:]
+                return
+        out.extend(run)
+        del run[:]
+
+    for ln in lines:
+        if ln.strip():
+            run.append(ln)
+        else:
+            flush()
+            out.append(ln)
+    flush()
+    if saved_runs == 0:
+        return lines, ""
+    return out, "collapsed {} passing test run(s) ({} lines)".format(saved_runs, saved_lines)
+
+
+# --- diff context collapse: long runs of unchanged diff lines
+def _diff_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
     if not any(ln.startswith(("--- ", "+++ ", "@@")) for ln in lines[:80]):
-        return text, ""
+        return lines, ""
     out: List[str] = []
     saved = 0
     run: List[str] = []
@@ -221,7 +513,7 @@ def _diff_collapse(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             saved += elided
         else:
             out.extend(run)
-        run.clear()
+        del run[:]
 
     for ln in lines:
         if ln.startswith(" "):
@@ -231,41 +523,72 @@ def _diff_collapse(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             out.append(ln)
     flush()
     if saved == 0:
-        return text, ""
-    return "\n".join(out), "collapsed {} unchanged diff context line(s)".format(saved)
+        return lines, ""
+    return out, "collapsed {} unchanged diff context line(s)".format(saved)
 
 
-# --- 6. head/tail truncate (lossy; only when a budget is set and still over)
-def _head_tail(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
-    budget = ctx.get("budget")
-    if not budget or len(text) <= budget:
-        return text, ""
-    keep = max(budget - 64, 0)  # room for the marker line
-    head = int(keep * 0.7)
-    tail = keep - head
-    elided = len(text) - keep
-    out = (text[:head] + "\n" + _marker("elided", "{} chars (head/tail kept)".format(elided))
-           + "\n" + (text[-tail:] if tail else ""))
-    return out, "truncated to budget ({} -> {})".format(len(text), len(out))
+# ---------------------------------------------------------------- profiles
 
-
-PROFILES: Dict[str, List[str]] = {
-    # "safe": lossless-ish only. "balanced": + diff collapse. "tight": + budget cut.
-    "safe": ["blob_placeholder", "json_compact", "log_dedupe", "ws_normalize"],
-    "balanced": ["blob_placeholder", "json_compact", "log_dedupe", "ws_normalize",
-                 "diff_collapse"],
-    "tight": ["blob_placeholder", "json_compact", "log_dedupe", "ws_normalize",
-              "diff_collapse", "head_tail"],
-}
-
-_FUNCS = {
+TEXT_STRATEGIES = {
+    "ansi_strip": _ansi_strip,
     "blob_placeholder": _blob_placeholder,
     "json_compact": _json_compact,
-    "log_dedupe": _log_dedupe,
-    "ws_normalize": _ws_normalize,
-    "diff_collapse": _diff_collapse,
+    "url_trim": _url_trim,
     "head_tail": _head_tail,
 }
+
+LINE_STRATEGIES = {
+    "log_dedupe": _log_dedupe,
+    "ws_normalize": _ws_normalize,
+    "prefix_trim": _prefix_trim,
+    "stack_collapse": _stack_collapse,
+    "test_collapse": _test_collapse,
+    "diff_collapse": _diff_collapse,
+}
+
+# "safe": lossless-ish only. "balanced": + content-aware collapse.
+# "tight": + budget cut. "auto": resolved by content sniffing (see compress).
+PROFILES: Dict[str, List[str]] = {
+    "safe": ["ansi_strip", "blob_placeholder", "json_compact",
+             "log_dedupe", "ws_normalize"],
+    "balanced": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+                 "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
+                 "test_collapse", "diff_collapse"],
+    "tight": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+              "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
+              "test_collapse", "diff_collapse", "head_tail"],
+}
+
+# strategies that compress_stream() applies (bounded memory, chunk-local)
+STREAM_STRATEGIES = ("ansi_strip", "log_dedupe", "ws_normalize")
+
+_STREAM_BATCH_LINES = 2000
+
+
+def _sniff_jsonish(text: str) -> bool:
+    """True when the text is a JSON document or NDJSON-ish (>=80% parseable)."""
+    s = text.strip()
+    if s[:1] in ("{", "["):
+        try:
+            json.loads(text)
+            return True
+        except ValueError:
+            pass
+    nonblank = [ln for ln in text.split("\n") if ln.strip()]
+    if len(nonblank) < 3:
+        return False
+    good = sum(1 for ln in nonblank if _parse_maybe(ln) is not None)
+    return good >= 0.8 * len(nonblank)
+
+
+def _resolve_auto(text: str, budget: Optional[int]) -> str:
+    """auto profile: JSON input -> safe (or tight when a budget must bite);
+    anything else -> balanced (or tight)."""
+    if budget:
+        return "tight"
+    if _sniff_jsonish(text):
+        return "safe"
+    return "balanced"
 
 
 # ---------------------------------------------------------------- public API
@@ -277,20 +600,124 @@ def compress(text: str, budget: Optional[int] = None,
 
     budget      : soft character budget; only the final (lossy) strategy may
                   cut content, and only if earlier strategies were not enough.
-    profile     : "safe" | "balanced" | "tight" (see PROFILES).
+    profile     : "safe" | "balanced" | "tight" | "auto" (see PROFILES).
+    """
+    if budget is not None and budget <= 0:
+        raise ValueError("budget must be a positive int")
+    if profile == "auto":
+        profile = _resolve_auto(text, budget)
+    if profile not in PROFILES:
+        raise ValueError("unknown profile: {} (expected one of {}, auto)".format(
+            profile, ", ".join(sorted(PROFILES))))
+
+    # CRLF-awareness: process in LF space, restore consistent CRLF at exit
+    # so marker lines never mix line endings.
+    had_crlf = "\r\n" in text
+    if had_crlf:
+        text = text.replace("\r\n", "\n")
+
+    ctx: Dict[str, Any] = {"budget": budget}
+    result = CompressResult(text=text, original_chars=len(text))
+    lines: Optional[List[str]] = None
+    cur_len = len(text)
+
+    for name in PROFILES[profile]:
+        if name in LINE_STRATEGIES:
+            if lines is None:
+                lines = result.text.split("\n")
+                result.text = ""
+            fn = LINE_STRATEGIES[name]
+            new_lines, note = fn(lines, ctx)
+            if new_lines is not lines and note:
+                new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
+                result.steps.append(Step(strategy=name, before=cur_len,
+                                         after=new_len, note=note))
+                lines = new_lines
+                cur_len = new_len
+        else:
+            if lines is not None:
+                result.text = "\n".join(lines)
+                lines = None
+            fn = TEXT_STRATEGIES[name]
+            current = result.text
+            new_text, note = fn(current, ctx)
+            if new_text != current:
+                result.text = new_text
+                result.steps.append(Step(strategy=name, before=cur_len,
+                                         after=len(new_text), note=note))
+                cur_len = len(new_text)
+    if lines is not None:
+        result.text = "\n".join(lines)
+    if had_crlf and result.text:
+        result.text = result.text.replace("\n", "\r\n")
+    return result
+
+
+def compress_stream(lines: Iterable[str],
+                    profile: str = "balanced") -> Iterator[CompressResult]:
+    """Stream-compress an iterable of lines (no trailing newlines), yielding
+    one :class:`CompressResult` per chunk with bounded memory.
+
+    Only line-local strategies apply (ansi_strip, log_dedupe with run-aware
+    chunk carry, ws_normalize). JSON parsing, prefix/stack/test/diff runs and
+    budget cuts need the whole text — use compress() for those.
     """
     if profile not in PROFILES:
         raise ValueError("unknown profile: {} (expected one of {})".format(
             profile, ", ".join(sorted(PROFILES))))
-    if budget is not None and budget <= 0:
-        raise ValueError("budget must be a positive int")
-    ctx: Dict[str, Any] = {"budget": budget}
+    state = {"line": None, "count": 0}  # type: Dict[str, Any]
+
+    def emit_run(out: List[str]) -> None:
+        line, count = state["line"], state["count"]
+        if line is None:
+            return
+        if count >= 3:
+            out.append(line)
+            out.append(_marker("repeat", "x{} (streamed)".format(count)))
+        else:
+            out.extend([line] * count)
+        state["line"], state["count"] = None, 0
+
+    batch: List[str] = []
+    for ln in lines:
+        for piece in ln.split("\n"):
+            if state["line"] is not None and piece == state["line"]:
+                state["count"] += 1
+            else:
+                emit_run(batch)
+                state["line"], state["count"] = piece, 1
+            if len(batch) >= _STREAM_BATCH_LINES:
+                yield _finish_stream_batch(batch, profile)
+                batch = []
+    emit_run(batch)
+    if batch:
+        yield _finish_stream_batch(batch, profile)
+
+
+def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
+    text = "\n".join(batch)
+    ctx: Dict[str, Any] = {"budget": None}
     result = CompressResult(text=text, original_chars=len(text))
-    for name in PROFILES[profile]:
-        current = result.text
-        new_text, note = _FUNCS[name](current, ctx)
-        if new_text != current:
+    if "ansi_strip" in STREAM_STRATEGIES and "\x1b" in text:
+        new_text, note = _ansi_strip(text, ctx)
+        if new_text != text:
             result.text = new_text
-            result.steps.append(Step(strategy=name, before=len(current),
+            result.steps.append(Step(strategy="ansi_strip", before=len(text),
                                      after=len(new_text), note=note))
+    if "log_dedupe" in STREAM_STRATEGIES:
+        cur = result.text
+        lines = cur.split("\n")
+        new_lines, note = _log_dedupe(lines, ctx)
+        if new_lines is not lines and note:
+            result.text = "\n".join(new_lines)
+            result.steps.append(Step(strategy="log_dedupe", before=len(cur),
+                                     after=len(result.text), note=note))
+    if "ws_normalize" in STREAM_STRATEGIES:
+        cur = result.text
+        lines = cur.split("\n")
+        new_lines, note = _ws_normalize(lines, ctx)
+        if new_lines is not lines and note:
+            result.text = "\n".join(new_lines)
+            result.steps.append(Step(strategy="ws_normalize", before=len(cur),
+                                     after=len(result.text), note=note))
     return result

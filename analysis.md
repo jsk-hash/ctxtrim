@@ -1,6 +1,6 @@
 # 高星开源项目特点分析 与 赛道选择(ctxtrim)
 
-> 依据:本工作区 [github-survey/report.md](../iLearn/github-survey/report.md) 与 [repos_classified.csv](../iLearn/github-survey/data/repos_classified.csv)(本地相对路径;项目已于 2026-11-29 迁移至 D:\2026-Zcode\ctxtrim)
+> 依据:[github-stars-survey/report.md](https://github.com/jsk-hash/github-stars-survey/blob/main/report.md) 与 [repos_classified.csv](https://github.com/jsk-hash/github-stars-survey/blob/main/data/repos_classified.csv)(本地工作区路径:`D:\2026-Zcode\iLearn\github-survey`)
 > (GitHub Search API,采集日 2026-11-29,star>30k 且近 6 个月有推送,共 1089 个仓库,三维度全量人工复核)
 
 ## 一、数据里的高星规律

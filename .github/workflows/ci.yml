@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
         include:
           # Python 3.9 is not in the ubuntu-24.04 runner toolcache; run that
           # leg on ubuntu-22.04 which still ships it.
@@ -29,3 +29,6 @@ jobs:
         run: python -c "import sys,os,unittest; sys.path.insert(0, os.path.join('tests')); from test_cli_security import TestSourceSecurity; t=unittest.TextTestRunner(verbosity=2); r=t.run(unittest.TestLoader().loadTestsFromTestCase(TestSourceSecurity)); sys.exit(0 if r.wasSuccessful() else 1)"
       - name: Benchmark smoke run
         run: python tools/benchmark.py
+      # deterministic gate: compression-effectiveness floors (never timing)
+      - name: Benchmark effectiveness gate
+        run: python tools/benchmark.py --check

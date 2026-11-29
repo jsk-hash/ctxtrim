@@ -1,9 +1,15 @@
 """ctxtrim.mcp_server — expose ctxtrim as an MCP (Model Context Protocol) server.
 
 Transport: newline-delimited JSON-RPC 2.0 over stdio, per the MCP spec.
-Run `ctxtrim serve` (or `python -m ctxtrim.serve`) and point any MCP client
-at it. Stdlib only; no network; untrusted tool text never leaves the process
-except as the compressed/audited result the caller asked for.
+Run `ctxtrim serve` (or `python -m ctxtrim.mcp_server`) and point any MCP
+client at it. Stdlib only; no network; untrusted tool text never leaves the
+process except as the compressed/audited result the caller asked for.
+
+Protocol notes:
+* initialize() negotiates the protocol version — when the client asks for a
+  version we support, we echo it back; otherwise we answer with our default.
+* Tool *execution* failures are reported as results with ``isError: true``
+  (per the MCP spec); malformed *arguments* stay JSON-RPC errors (-32602).
 """
 from __future__ import annotations
 
@@ -13,11 +19,13 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from . import __version__
-from .audit import audit, risk_score
+from .audit import audit, redact, risk_score
 from .budget import allocate_pairs
+from .journal import verify_text as journal_verify_text
 from .strategies import compress
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 SERVER_INFO = {"name": "ctxtrim", "version": __version__}
 
 TOOLS = [
@@ -33,7 +41,8 @@ TOOLS = [
                 "budget": {"type": "integer",
                            "description": "soft character budget (lossy cut only if needed)"},
                 "profile": {"type": "string",
-                            "enum": ["safe", "balanced", "tight"], "default": "balanced"},
+                            "enum": ["safe", "balanced", "tight", "auto"],
+                            "default": "balanced"},
             },
             "required": ["text"],
         },
@@ -41,8 +50,9 @@ TOOLS = [
     {
         "name": "ctxtrim_audit",
         "description": ("Heuristic scan of untrusted text for prompt injection, "
-                        "hidden Unicode, exfiltration commands and credential-shaped "
-                        "strings. Advisory, not a guarantee."),
+                        "tool-call spoofing, jailbreak phrasing, hidden Unicode, "
+                        "exfiltration commands and credential-shaped strings. "
+                        "Advisory, not a guarantee."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -66,6 +76,31 @@ TOOLS = [
                 "total": {"type": "integer"},
             },
             "required": ["items", "total"],
+        },
+    },
+    {
+        "name": "ctxtrim_verify",
+        "description": ("Verify the SHA-256 hash chain of a ctxtrim journal "
+                        "(the JSONL content itself, not a file path) and report "
+                        "whether any record was edited or removed."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string",
+                            "description": "journal JSONL content to verify"},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "ctxtrim_redact",
+        "description": ("Replace credential-shaped literals (api keys, tokens) "
+                        "with a SHA-256 digest marker so secrets never enter "
+                        "the context. Returns the redacted text and count."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
         },
     },
 ]
@@ -107,10 +142,24 @@ def _tool_split(args: Dict[str, Any]) -> str:
                       ensure_ascii=False)
 
 
+def _tool_verify(args: Dict[str, Any]) -> str:
+    res = journal_verify_text(args["content"])
+    return json.dumps(res, ensure_ascii=False)
+
+
+def _tool_redact(args: Dict[str, Any]) -> str:
+    text, count = redact(args["text"])
+    return json.dumps({"redacted": count, "text": text,
+                       "note": "secrets replaced by sha256 digest markers"},
+                      ensure_ascii=False)
+
+
 _HANDLERS = {
     "ctxtrim_shrink": _tool_shrink,
     "ctxtrim_audit": _tool_audit,
     "ctxtrim_split": _tool_split,
+    "ctxtrim_verify": _tool_verify,
+    "ctxtrim_redact": _tool_redact,
 }
 
 
@@ -128,8 +177,11 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "error": {"code": code, "message": message}}
 
     if method == "initialize":
+        requested = (msg.get("params") or {}).get("protocolVersion")
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS \
+            else PROTOCOL_VERSION
         return ok({
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": SERVER_INFO,
         })
@@ -148,7 +200,12 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
             text_out = handler(params.get("arguments") or {})
         except (KeyError, TypeError, ValueError) as exc:
+            # argument shape problems stay protocol-level errors
             return err(-32602, "invalid arguments: {}".format(exc))
+        except Exception as exc:  # execution failure -> isError result (MCP spec)
+            return ok({"content": [{"type": "text",
+                                    "text": "ctxtrim tool failed: {}".format(exc)}],
+                       "isError": True})
         return ok({"content": [{"type": "text", "text": text_out}]})
     if msg_id is None:
         return None

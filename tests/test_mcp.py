@@ -38,7 +38,48 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(resp[0]["result"]["protocolVersion"], "2024-11-05")
         self.assertEqual(resp[0]["result"]["serverInfo"]["name"], "ctxtrim")
         names = [t["name"] for t in resp[1]["result"]["tools"]]
-        self.assertEqual(names, ["ctxtrim_shrink", "ctxtrim_audit", "ctxtrim_split"])
+        self.assertEqual(names, ["ctxtrim_shrink", "ctxtrim_audit",
+                                 "ctxtrim_split", "ctxtrim_verify",
+                                 "ctxtrim_redact"])
+
+    def test_initialize_negotiates_protocol_version(self):
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "initialize",
+             "params": {"protocolVersion": "1999-01-01"}},
+        ]
+        resp = self._session(msgs)
+        self.assertEqual(resp[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(resp[1]["result"]["protocolVersion"], "2024-11-05")
+
+    def test_tool_verify_checks_chain(self):
+        from ctxtrim.journal import Journal
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            jp = os.path.join(d, "j.jsonl")
+            Journal(jp).append(kind="shrink", input_sha256="a"*64, output_sha256="b"*64)
+            content = open(jp, encoding="utf-8").read()
+        call = {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {"name": "ctxtrim_verify", "arguments": {"content": content}}}
+        r = self._session([call])[0]
+        payload = json.loads(r["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["records"], 1)
+        bad = call["params"]["arguments"]["content"].replace("shrink", "tampered")
+        r2 = self._session([{**call, "id": 11, "params": {"name": "ctxtrim_verify",
+                                                          "arguments": {"content": bad}}}])[0]
+        payload2 = json.loads(r2["result"]["content"][0]["text"])
+        self.assertFalse(payload2["ok"])
+
+    def test_tool_redact_hides_secret(self):
+        call = {"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "ctxtrim_redact",
+                           "arguments": {"text": "key=sk-abcdef1234567890abcdef"}}}
+        r = self._session([call])[0]
+        payload = json.loads(r["result"]["content"][0]["text"])
+        self.assertEqual(payload["redacted"], 1)
+        self.assertNotIn("sk-abcdef1234567890abcdef", payload["text"])
 
     def test_tool_call_shrink_is_deterministic_and_reports(self):
         text = json.dumps({"a": 1, "b": None}) + "\n" + "dup\n" * 10

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -71,9 +72,37 @@ class Journal:
         with open(self.path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True,
                                 separators=(",", ":")) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # survive a crash: the record is on disk
         self._seq += 1
         self._prev = rec["hash"]
         return rec
+
+
+def _verify_records(records: List[str]) -> Dict[str, Any]:
+    """Hash-chain check over already-read JSONL lines."""
+    prev = GENESIS
+    count = 0
+    for line in records:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            return {"ok": False, "records": count + 1, "broken_at": None,
+                    "reason": "not valid JSON"}
+        count += 1
+        claimed = rec.pop("hash", None)
+        expected = _entry_hash(rec, prev)
+        if claimed != expected:
+            return {"ok": False, "records": count, "broken_at": rec.get("seq"),
+                    "reason": "hash mismatch (record edited)"}
+        if rec.get("prev_hash") != prev:
+            return {"ok": False, "records": count, "broken_at": rec.get("seq"),
+                    "reason": "prev_hash mismatch (record inserted/removed)"}
+        prev = claimed
+    return {"ok": True, "records": count, "broken_at": None, "reason": ""}
 
 
 def verify(path: str) -> Dict[str, Any]:
@@ -82,8 +111,25 @@ def verify(path: str) -> Dict[str, Any]:
     Returns {"ok": bool, "records": int, "broken_at": seq or None,
              "reason": str or ""}.
     """
-    prev = GENESIS
+    with open(path, "r", encoding="utf-8") as fh:
+        return _verify_records(fh.readlines())
+
+
+def verify_text(content: str) -> Dict[str, Any]:
+    """Same check as verify() but over journal JSONL content held in memory
+    (used by the MCP ctxtrim_verify tool)."""
+    return _verify_records(content.splitlines())
+
+
+def stats(path: str) -> Dict[str, Any]:
+    """Summarize a journal without checking it: record count, per-kind
+    histogram, first/last timestamps, seq range."""
+    kinds: Dict[str, int] = {}
     count = 0
+    first_ts = ""
+    last_ts = ""
+    first_seq = 0
+    last_seq = 0
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -91,13 +137,16 @@ def verify(path: str) -> Dict[str, Any]:
                 continue
             rec = json.loads(line)
             count += 1
-            claimed = rec.pop("hash", None)
-            expected = _entry_hash(rec, prev)
-            if claimed != expected:
-                return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                        "reason": "hash mismatch (record edited)"}
-            if rec.get("prev_hash") != prev:
-                return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                        "reason": "prev_hash mismatch (record inserted/removed)"}
-            prev = claimed
-    return {"ok": True, "records": count, "broken_at": None, "reason": ""}
+            kind = str(rec.get("kind", "?"))
+            kinds[kind] = kinds.get(kind, 0) + 1
+            ts = str(rec.get("ts", ""))
+            if ts:
+                if not first_ts:
+                    first_ts = ts
+                last_ts = ts
+            seq = int(rec.get("seq", 0))
+            if not first_seq:
+                first_seq = seq
+            last_seq = seq
+    return {"records": count, "kinds": kinds, "first_ts": first_ts,
+            "last_ts": last_ts, "first_seq": first_seq, "last_seq": last_seq}
