@@ -6,13 +6,25 @@
 
 ## 第 0 周(发布前,全部就绪才算完)
 
+- [x] **公开仓库已创建并推送**:https://github.com/jsk-hash/ctxtrim(main + v0.1.0 tag)
 - [x] MIT 协议、SECURITY.md、CONTRIBUTING.md、CI(3 系统 × 5 Python 版本)
 - [x] 零依赖 + 源码安全自检测试(供应链安全是本项目的卖点,不能破)
 - [x] README 双语 + 基准表(数字必须能被 `tools/benchmark.py` 复现)
-- [ ] **15 秒 GIF/asciinema**:终端里 `ctxtrim shrink` 前后对比(放 README 顶部)
-- [ ] PyPI 发 0.1.0(`pip install ctxtrim` 必须可用;名字冲突先查)
-- [ ] 一个真实场景集成示例:接到 MCP server 或 Claude Code hook 的 10 行教程
+- [x] **15 秒 GIF**:docs/demo.gif 已生成并嵌入 README(真实 CLI 输出录制)
+- [x] 仓库 topics 按调查数据高频词设置(ai-agents/mcp/claude-code/codex/token-usage 等 13 个)
+- [x] MCP server 集成:`ctxtrim serve`(tools: shrink/audit/split)+ 7 个端到端测试
+- [ ] **PyPI 发 0.1.0**:包名 `ctxtrim` 已确认可用(404=未被占用);dist 已本地构建;
+      上传需你的 PyPI 账号令牌,命令见下方"PyPI 发布步骤"
+- [ ] 一个真实场景集成示例:接到 MCP server 或 Claude Code hook 的 10 行教程(MCP 已就绪,hook 教程待写)
 - [ ] CHANGELOG.md + v0.1.0 release notes
+
+### PyPI 发布步骤(需要你操作,约 5 分钟)
+
+1. 注册/登录 pypi.org → Settings → API tokens → 新建 token(勾选 upload 范围)
+2. 本地执行:`python -m twine upload dist/ctxtrim-0.1.0* -u __token__ -p <你的token>`
+   (或把 token 存入 `~/.pypirc` 后直接 `twine upload dist/*`)
+3. 发完回 GitHub 建 v0.1.0 Release,附 CHANGELOG
+> 注意:公开发布不可撤销,上传前请先人工过一遍 `dist/` 内的包内容。
 
 ## 第 1 周:冷启动(目标 150~300 star)
 

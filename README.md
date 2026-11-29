@@ -5,8 +5,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
-[![Tests](https://github.com/ctxtrim/ctxtrim/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![Tests](https://github.com/jsk-hash/ctxtrim/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](pyproject.toml)
+
+![ctxtrim terminal demo](docs/demo.gif)
 
 ---
 
@@ -61,6 +63,22 @@ $ ctxtrim verify journal.jsonl
 journal OK: 3 record(s)
 ```
 
+### MCP server / 作为 MCP 服务器运行
+
+`ctxtrim serve` speaks MCP (newline-delimited JSON-RPC over stdio), so any
+MCP client can call ctxtrim as tools — add one block to your client config:
+
+```json
+{ "mcpServers": { "ctxtrim": { "command": "ctxtrim", "args": ["serve"] } } }
+```
+
+Tools exposed: `ctxtrim_shrink`, `ctxtrim_audit`, `ctxtrim_split`.
+
+```bash
+# or from source
+python -m ctxtrim.mcp_server
+```
+
 ```python
 from ctxtrim import compress, audit, allocate_pairs, Journal
 
@@ -88,7 +106,7 @@ Journal("journal.jsonl").append(kind="shrink",
 | test_runner_output | 58,199 | 40,847 | **29.8%** | — |
 | diff_400ctx | 13,177 | 323 | **97.5%** | — |
 
-Deterministic end-to-end; the 61-test suite includes a byte-level determinism check.
+Deterministic end-to-end; the 67-test suite includes a byte-level determinism check.
 
 ## How it works / 工作原理
 
@@ -153,7 +171,8 @@ Python 3.9 – 3.13, any OS. Nothing else.
 
 ## Roadmap / 路线图
 
-- [ ] MCP server wrapper (`ctxtrim serve`) exposing shrink/audit as tools
+- [x] MCP server wrapper (`ctxtrim serve`) exposing shrink/audit/split as tools
+- [ ] Claude Code hook recipe (one-file integration guide)
 - [ ] pluggable custom strategies via entry points
 - [ ] optional token-accurate budgeting (tokenizer adapters, still optional deps)
 - [ ] `--report html` static audit report

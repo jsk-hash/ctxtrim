@@ -124,6 +124,11 @@ def _cmd_split(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from .mcp_server import serve
+    return serve()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ctxtrim",
@@ -164,6 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
     gp.add_argument("--total", type=int, required=True, help="total char budget")
     gp.add_argument("--json", action="store_true")
     gp.set_defaults(func=_cmd_split)
+
+    mp = sub.add_parser("serve", help="run ctxtrim as an MCP server (stdio JSON-RPC)")
+    mp.set_defaults(func=_cmd_serve)
     return p
 
 
