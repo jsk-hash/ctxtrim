@@ -29,11 +29,13 @@ ctxtrim 再进入上下文——`--in-place` 一行搞定"落盘 → 覆盖 → 
 { "hooks": { "PostToolUse": [ {
     "matcher": "Bash",
     "hooks": [ { "type": "command",
-      "command": "ctxtrim shrink --auto --budget 2000 --quiet --in-place \"$CLAUDE_TOOL_OUTPUT_FILE\" >/dev/null 2>&1 || true" } ] } ] } }
+      "command": "ctxtrim shrink --quiet --in-place \"$CLAUDE_TOOL_OUTPUT_FILE\" >/dev/null 2>&1 || true" } ] } ] } }
 ```
 
-(以你所用版本的 hook 字段为准。`--auto` 按内容嗅探选档;`--in-place` 直接覆盖
-原文件,不再需要 shell 重定向黑魔法;`--quiet` 保证 hook 日志干净。)
+(以你所用版本的 hook 字段为准;这一行与 `ctxtrim init --for claude-code` 的输出
+一致。默认 profile 就是 `auto`,按内容嗅探选档,不需要旗标;`--in-place` 直接覆盖
+原文件,而且**仍会把结果打印到 stdout**,所以有 `>/dev/null`;`--quiet` 保证 hook
+日志干净;`|| true` 让 ctxtrim 的非零退出不会连带让工具调用失败。)
 
 同样的思路适用于任何带 hook/包装器的 harness(Codex、OpenClaw、自研 runner):
 找到"工具输出进入模型之前"的那一行代码或配置,插一句 ctxtrim 即可。
@@ -73,6 +75,17 @@ for chunk in compress_stream(open("huge.log", newline="")):
     feed_to_model(chunk.text)   # 仅行级策略;见 API 文档的限制说明
 ```
 
+v0.5.0 新增的几个库入口,CLI 的新命令都建在它们上面:
+
+- `compress(text, skip=("log_dedupe",))`:把指定策略移出管线,对应 `shrink --skip`;
+- `explain_strategies(text, ...)`:逐策略解释,对应 `ctxtrim why`;
+- `sanitize_text(text)`:去 ANSI 转义、去控制字符、把隐形 Unicode 显形为 `\uXXXX`,
+  摘要卡片、`audit --explain` 和 SARIF 消息共用它来显示不可信文本;
+- `redact_detailed(text, allow=("password",))`:带放行名单的脱敏,对应 `redact --allow`。
+
+完整的函数级参考见 [api.md](api.md),由源码生成。
+```
+
 ## 原则 / Principles
 
 - 压缩发生在**你的代码**里,不是黑盒代理 —— 输出永远可复现、可 diff。
@@ -80,3 +93,6 @@ for chunk in compress_stream(open("huge.log", newline="")):
   用户同样的闸门。
 - 日志只增不改;`ctxtrim verify --stats` 随时可证明没人动过。
 - 贴日志/issue 前先 `ctxtrim redact`,密钥永不落地。
+- 把不可信文本交给别的模型时,用 `shrink --wrap -o FILE` 加上 untrusted
+  begin/end 标记(带正文哈希前缀和行数);它是给读者的标签,不是安全边界——
+  挡不住正文里伪造的 end 标记。

@@ -16,10 +16,16 @@ Thanks for helping! / 感谢参与!
 ## Dev workflow / 开发流程
 
 ```bash
-git clone https://github.com/ctxtrim/ctxtrim && cd ctxtrim
-python -m unittest discover -s tests -v     # 61 tests, offline, ~2s
+git clone https://github.com/jsk-hash/ctxtrim && cd ctxtrim
+python -m unittest discover -s tests -v     # offline, stdlib only
 python tools/benchmark.py                    # keep the README numbers honest
 ```
+
+Gates the suite runs on itself, so they need no extra step: the source
+security self-audit, a Python 3.9 syntax check, and an annotation-and-docstring
+check for the public API. From a checkout, `python -m tools.coverage` reports
+line coverage and `python tools/schema_check.py` validates a `--json` report
+against the schemas in `docs/schema/`.
 
 Style: stdlib `unittest`, no linters enforced yet; keep lines < 100 chars,
 match the existing comment density. PRs with tests and a one-paragraph

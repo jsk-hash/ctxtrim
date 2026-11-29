@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ctxtrim:schema:audit-report",
+  "title": "ctxtrim audit report",
+  "description": "Report emitted by `ctxtrim audit --json`. One line when --compact is given; the data is identical either way.",
+  "type": "object",
+  "required": ["path", "risk_score", "risk_label", "findings", "suppressed_hits"],
+  "properties": {
+    "path": { "type": "string" },
+    "risk_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "risk_label": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule", "severity", "count", "lines", "hint"],
+        "properties": {
+          "rule": { "type": "string" },
+          "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+          "count": { "type": "integer", "minimum": 1 },
+          "lines": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 1 }
+          },
+          "hint": { "type": "string" }
+        }
+      }
+    },
+    "suppressed_hits": { "type": "integer", "minimum": 0 },
+    "encoding": { "type": "string" }
+  }
+}

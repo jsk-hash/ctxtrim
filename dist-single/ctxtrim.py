@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # ======================================================================
 # ---------------------------------------------------------------------
@@ -33,7 +33,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Sequence, Tuple
 
 # ---------------------------------------------------------------- data types
 
@@ -48,6 +48,7 @@ class Step:
     note: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serializable view of this step."""
         return {"strategy": self.strategy, "before": self.before,
                 "after": self.after, "note": self.note}
 
@@ -64,6 +65,7 @@ class CompressResult:
 
     @property
     def final_chars(self) -> int:
+        """Character count of the compressed output."""
         return len(self.text)
 
     @property
@@ -74,9 +76,11 @@ class CompressResult:
         return 1.0 - self.final_chars / self.original_chars
 
     def trail(self) -> List[Dict[str, Any]]:
+        """Return every applied step as a JSON-serializable dict."""
         return [s.as_dict() for s in self.steps]
 
     def summary(self) -> str:
+        """One-line human summary: chars, ratio, tokens, strategy count."""
         return ("{} -> {} chars ({:.1%} saved, ~{} -> {} tokens, "
                 "{} strategies)".format(
                     self.original_chars, self.final_chars, self.ratio,
@@ -105,12 +109,57 @@ _CSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESC2_RE = re.compile(r"\x1b[@-Z\\-_]")
 
+# combined ANSI escape matcher (public: shared with the CLI's display
+# sanitation so the two never drift apart)
+ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                     r"|\x1b[@-Z\\-_]")
+
+# C0 control characters and DEL, except tab (kept for alignment)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+# invisible/bidi Unicode (same set the hidden-unicode audit rule covers),
+# plus C1 controls and the soft hyphen — replaced with visible \uXXXX text,
+# never silently deleted
+_HIDDEN_UNICODE_RE = re.compile(u"[\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\ufeff\u0080-\u009f\u00ad]")
+
+
+def _reveal_hidden(match: "re.Match[str]") -> str:  # type: ignore[name-defined]
+    return "\\u%04x" % ord(match.group(0))
+
+
+def sanitize_text(text: str) -> str:
+    """Strip ANSI escape sequences; drop all C0 control characters (except
+    tab) and DEL; replace invisible/bidi Unicode, C1 controls and the soft
+    hyphen with their visible ``\\uXXXX`` form so hostile text can neither
+    fake display output nor vanish silently. Deterministic."""
+    text = _CONTROL_RE.sub("", ANSI_RE.sub("", text))
+    return _HIDDEN_UNICODE_RE.sub(_reveal_hidden, text)
+
+
+def sniff_jsonish(text: str) -> bool:
+    """True when the text is a JSON document or NDJSON-ish (>=80% parseable).
+    Public wrapper over the auto-profile sniffing used by compress()."""
+    return _sniff_jsonish(text)
+
 
 def _ansi_strip(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     if "\x1b" not in text:
         return text, ""
-    hits = len(_CSI_RE.findall(text)) + len(_OSC_RE.findall(text)) + len(_ESC2_RE.findall(text))
-    out = _ESC2_RE.sub("", _OSC_RE.sub("", _CSI_RE.sub("", text)))
+    # legacy sequential order (CSI -> OSC -> ESC2), repeated to a fixed
+    # point: this is a strictly stronger cleaner than a single pass —
+    # sequences that only become complete after an earlier removal (e.g.
+    # ESC ESC[0m]0;title BEL hides an OSC) are also removed. Equal to the
+    # legacy output on well-formed input; never longer, never leaves a
+    # complete escape sequence behind.
+    out = text
+    hits = 0
+    while True:
+        prev = out
+        hits += (len(_CSI_RE.findall(out)) + len(_OSC_RE.findall(out))
+                 + len(_ESC2_RE.findall(out)))
+        out = _ESC2_RE.sub("", _OSC_RE.sub("", _CSI_RE.sub("", out)))
+        if out == prev:
+            break
     if out == text:
         return text, ""
     return out, "stripped {} ANSI escape sequence(s)".format(hits)
@@ -671,6 +720,96 @@ STREAM_STRATEGIES = ("ansi_strip", "log_dedupe", "ws_normalize")
 
 _STREAM_BATCH_LINES = 2000
 
+# every valid strategy name, canonical order (text first, then line-local)
+STRATEGY_NAMES: Tuple[str, ...] = tuple(TEXT_STRATEGIES) + tuple(LINE_STRATEGIES)
+
+
+def _validated_skip(skip: Iterable[str]) -> set:
+    """Validate a --skip style iterable; return it as a set (deterministic)."""
+    names = list(skip)
+    known = set(STRATEGY_NAMES)
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise ValueError(
+            "unknown strategy: {} (valid: {})".format(
+                ", ".join(sorted(unknown)), ", ".join(STRATEGY_NAMES)))
+    return set(names)
+
+
+def resolve_profile(text: str, budget: Optional[int] = None) -> str:
+    """Resolve the "auto" profile for *text* — the exact logic compress()
+    uses, shared with `ctxtrim why`."""
+    return _resolve_auto(text, budget)
+
+
+def explain_strategies(text: str, profile: str = "auto",
+                       budget: Optional[int] = None,
+                       mode: str = "pipeline",
+                       skip: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """Explain what each strategy does to *text*.
+
+    mode="pipeline" (default): simulate the real compress() pipeline in
+    order — each strategy acts on the previous strategy's output — so the
+    numbers and triggered flags match what shrink actually did (for the
+    triggered entries: strategy, before, after are identical to
+    CompressResult.steps).
+
+    mode="independent": judge every strategy separately against the
+    pristine original text (what --all shows; explicitly labelled as such
+    by the CLI). profile="all" means every known strategy.
+
+    Each entry: strategy, kind (text|line), profiles it belongs to,
+    triggered, before/after char counts, note. Deterministic.
+    """
+    if mode not in ("pipeline", "independent"):
+        raise ValueError("unknown mode: {} (pipeline|independent)".format(mode))
+    profile_of: Dict[str, List[str]] = {}
+    for pname, members in PROFILES.items():
+        for m in members:
+            profile_of.setdefault(m, []).append(pname)
+
+    if mode == "pipeline":
+        if profile == "all":
+            raise ValueError("pipeline mode needs a concrete profile")
+        result, entries = _run_pipeline(text, profile, budget, skip=skip)
+        for e in entries:
+            e["profiles"] = profile_of.get(e["strategy"], [])
+        return entries
+
+    if profile == "all":
+        names: List[str] = list(STRATEGY_NAMES)
+    else:
+        if profile == "auto":
+            profile = _resolve_auto(text, budget)
+        if profile not in PROFILES:
+            raise ValueError("unknown profile: {}".format(profile))
+        names = list(PROFILES[profile])
+    entries = []
+    for name in names:
+        kind = "line" if name in LINE_STRATEGIES else "text"
+        fn = LINE_STRATEGIES.get(name) or TEXT_STRATEGIES[name]
+        ctx: Dict[str, Any] = {"budget": budget}
+        if kind == "line":
+            lines = text.split("\n")
+            new_lines, note = fn(lines, ctx)
+            after = (sum(len(ln) for ln in new_lines) + len(new_lines) - 1
+                     if new_lines is not lines else len(text))
+            new_text = "\n".join(new_lines) if new_lines is not lines else text
+        else:
+            new_text, note = fn(text, ctx)
+            after = len(new_text)
+        triggered = new_text != text
+        entries.append({
+            "strategy": name,
+            "kind": kind,
+            "profiles": profile_of.get(name, []),
+            "triggered": triggered,
+            "before": len(text),
+            "after": after if triggered else len(text),
+            "note": note if triggered else "",
+        })
+    return entries
+
 
 def _sniff_jsonish(text: str) -> bool:
     """True when the text is a JSON document or NDJSON-ish (>=80% parseable)."""
@@ -716,16 +855,32 @@ def estimate_tokens(text: str) -> int:
 
 
 def compress(text: str, budget: Optional[int] = None,
-             profile: str = "auto") -> CompressResult:
+             profile: str = "auto", skip: Sequence[str] = ()) -> CompressResult:
     """Shrink *text* deterministically.
 
     budget      : soft character budget; only the final (lossy) strategy may
                   cut content, and only if earlier strategies were not enough.
     profile     : "auto" (default — sniffs content) | "safe" | "balanced"
                   | "tight" (see PROFILES).
+    skip        : strategy names to exclude from the profile's pipeline
+                  (validated against TEXT_STRATEGIES / LINE_STRATEGIES).
+                  Unknown names raise ValueError. Skipping every strategy in
+                  the profile returns the text unchanged with no steps.
     """
     if budget is not None and budget <= 0:
         raise ValueError("budget must be a positive int")
+    result, _entries = _run_pipeline(text, profile, budget, skip)
+    return result
+
+
+def _run_pipeline(text: str, profile: str, budget: Optional[int],
+                  skip: Sequence[str] = ()
+                  ) -> Tuple[CompressResult, List[Dict[str, Any]]]:
+    """The single compression pipeline shared by compress() and the `why`
+    report — one implementation, so `why` can never drift from what shrink
+    actually does. Returns the result plus per-strategy records (when
+    skipping, records are emitted with triggered=False and unchanged size)."""
+    skip_set = _validated_skip(skip)
     if profile == "auto":
         profile = _resolve_auto(text, budget)
     if profile not in PROFILES:
@@ -741,40 +896,49 @@ def compress(text: str, budget: Optional[int] = None,
     ctx: Dict[str, Any] = {"budget": budget}
     result = CompressResult(text=text, original_chars=len(text),
                             est_tokens_in=estimate_tokens(text))
+    entries: List[Dict[str, Any]] = []
     lines: Optional[List[str]] = None
     cur_len = len(text)
 
     for name in PROFILES[profile]:
-        if name in LINE_STRATEGIES:
-            if lines is None:
-                lines = result.text.split("\n")
-                result.text = ""
-            fn = LINE_STRATEGIES[name]
-            new_lines, note = fn(lines, ctx)
-            if new_lines is not lines and note:
-                new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                result.steps.append(Step(strategy=name, before=cur_len,
-                                         after=new_len, note=note))
-                lines = new_lines
-                cur_len = new_len
-        else:
-            if lines is not None:
-                result.text = "\n".join(lines)
-                lines = None
-            fn = TEXT_STRATEGIES[name]
-            current = result.text
-            new_text, note = fn(current, ctx)
-            if new_text != current:
-                result.text = new_text
-                result.steps.append(Step(strategy=name, before=cur_len,
-                                         after=len(new_text), note=note))
-                cur_len = len(new_text)
+        kind = "line" if name in LINE_STRATEGIES else "text"
+        rec: Dict[str, Any] = {"strategy": name, "kind": kind,
+                               "triggered": False, "before": cur_len,
+                               "after": cur_len, "note": ""}
+        if name not in skip_set:
+            if kind == "line":
+                if lines is None:
+                    lines = result.text.split("\n")
+                    result.text = ""
+                fn = LINE_STRATEGIES[name]
+                new_lines, note = fn(lines, ctx)
+                if new_lines is not lines and note:
+                    new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
+                    result.steps.append(Step(strategy=name, before=cur_len,
+                                             after=new_len, note=note))
+                    lines = new_lines
+                    cur_len = new_len
+                    rec.update(triggered=True, after=new_len, note=note)
+            else:
+                if lines is not None:
+                    result.text = "\n".join(lines)
+                    lines = None
+                fn = TEXT_STRATEGIES[name]
+                current = result.text
+                new_text, note = fn(current, ctx)
+                if new_text != current:
+                    result.text = new_text
+                    result.steps.append(Step(strategy=name, before=cur_len,
+                                             after=len(new_text), note=note))
+                    cur_len = len(new_text)
+                    rec.update(triggered=True, after=len(new_text), note=note)
+        entries.append(rec)
     if lines is not None:
         result.text = "\n".join(lines)
     if had_crlf and result.text:
         result.text = result.text.replace("\n", "\r\n")
     result.est_tokens_out = estimate_tokens(result.text)
-    return result
+    return result, entries
 
 
 def compress_to_token_budget(text: str, token_budget: int,
@@ -803,7 +967,8 @@ def compress_to_token_budget(text: str, token_budget: int,
 
 
 def compress_stream(lines: Iterable[str],
-                    profile: str = "auto") -> Iterator[CompressResult]:
+                    profile: str = "auto",
+                    skip: Sequence[str] = ()) -> Iterator[CompressResult]:
     """Stream-compress an iterable of lines (no trailing newlines), yielding
     one :class:`CompressResult` per chunk with bounded memory.
 
@@ -811,6 +976,7 @@ def compress_stream(lines: Iterable[str],
     chunk carry, ws_normalize). JSON parsing, prefix/stack/test/diff runs and
     budget cuts need the whole text — use compress() for those. ``auto``
     resolves to ``balanced`` here (chunk-local sniffing is meaningless).
+    ``skip`` excludes stream-capable strategies by name (validated).
     """
     if profile == "auto":
         profile = "balanced"
@@ -839,24 +1005,26 @@ def compress_stream(lines: Iterable[str],
                 emit_run(batch)
                 state["line"], state["count"] = piece, 1
             if len(batch) >= _STREAM_BATCH_LINES:
-                yield _finish_stream_batch(batch, profile)
+                yield _finish_stream_batch(batch, profile, skip)
                 batch = []
     emit_run(batch)
     if batch:
-        yield _finish_stream_batch(batch, profile)
+        yield _finish_stream_batch(batch, profile, skip)
 
 
-def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
+def _finish_stream_batch(batch: List[str], profile: str,
+                         skip: Sequence[str] = ()) -> CompressResult:
     text = "\n".join(batch)
     ctx: Dict[str, Any] = {"budget": None}
     result = CompressResult(text=text, original_chars=len(text))
-    if "ansi_strip" in STREAM_STRATEGIES and "\x1b" in text:
+    active = [s for s in STREAM_STRATEGIES if s not in set(skip)]
+    if "ansi_strip" in active and "\x1b" in text:
         new_text, note = _ansi_strip(text, ctx)
         if new_text != text:
             result.text = new_text
             result.steps.append(Step(strategy="ansi_strip", before=len(text),
                                      after=len(new_text), note=note))
-    if "log_dedupe" in STREAM_STRATEGIES:
+    if "log_dedupe" in active:
         cur = result.text
         lines = cur.split("\n")
         new_lines, note = _log_dedupe(lines, ctx)
@@ -864,7 +1032,7 @@ def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
             result.text = "\n".join(new_lines)
             result.steps.append(Step(strategy="log_dedupe", before=len(cur),
                                      after=len(result.text), note=note))
-    if "ws_normalize" in STREAM_STRATEGIES:
+    if "ws_normalize" in active:
         cur = result.text
         lines = cur.split("\n")
         new_lines, note = _ws_normalize(lines, ctx)
@@ -895,7 +1063,7 @@ separately so suppression is never silent.
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Pattern, Tuple
+from typing import Any, Dict, List, Pattern, Sequence, Tuple
 
 SEVERITIES = ("low", "medium", "high")
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
@@ -906,6 +1074,9 @@ _SUPPRESS_RE = re.compile(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?")
 
 @dataclass
 class Finding:
+    """One audit rule hit: the rule id, its severity, how many lines
+    matched, up to five 1-based line numbers, and the human hint."""
+
     rule: str
     severity: str
     count: int
@@ -913,6 +1084,7 @@ class Finding:
     hint: str
 
     def as_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serializable view of this finding."""
         return {"rule": self.rule, "severity": self.severity, "count": self.count,
                 "lines": self.lines, "hint": self.hint}
 
@@ -1026,6 +1198,35 @@ def audit_detailed(text: str, min_severity: str = "low"
     return findings, suppressed
 
 
+def rules_table() -> List[Dict[str, Any]]:
+    """Every audit rule as {id, severity, hint}, in _RULES canonical order —
+    the shared data source for `ctxtrim rules` and the SARIF rules array."""
+    return [{"id": rule[0], "severity": rule[1], "hint": rule[3]}
+            for rule in _RULES]
+
+
+def rule_patterns() -> List[Tuple[str, str]]:
+    """(rule id, regex source) pairs in canonical order — used by
+    `audit --explain` to show the exact pattern behind a finding."""
+    return [(rule[0], rule[2].pattern) for rule in _RULES]
+
+
+def all_hit_lines(text: str, rule_id: str) -> List[int]:
+    """Every 1-based line number where *rule_id* matches — unlike
+    Finding.lines (capped at 5), this rescans the full text and honors
+    ctxtrim:ignore suppression exactly like audit_detailed()."""
+    pattern = next((r[2] for r in _RULES if r[0] == rule_id), None)
+    if pattern is None:
+        raise ValueError("unknown rule: {}".format(rule_id))
+    raw_lines = text.split("\n")
+    suppressions = [None if m is None else (m.group(1) or "")
+                    for m in (re.search(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?", ln)
+                              for ln in raw_lines)]
+    return [i for i, ln in enumerate(raw_lines, 1)
+            if pattern.search(ln)
+            and not _rule_is_suppressed(rule_id, suppressions[i - 1])]
+
+
 def audit(text: str, min_severity: str = "low") -> List[Finding]:
     """Scan *text* and return findings sorted by severity (worst first).
 
@@ -1075,6 +1276,12 @@ def _redact_marker(value: str) -> str:
         value.encode("utf-8", "replace")).hexdigest()[:12])
 
 
+# key families: api_key / api-key / apikey are the same key
+def _key_family(key: str) -> str:
+    k = key.strip().lower().replace("-", "_")
+    return "api_key" if k == "apikey" else k
+
+
 def redact(text: str) -> Tuple[str, int]:
     """Replace credential-shaped literals with a digest marker.
 
@@ -1082,16 +1289,37 @@ def redact(text: str) -> Tuple[str, int]:
     so a later re-scan or journal comparison can still tell secrets apart
     without ever carrying them. Deterministic; (redacted_text, count).
     """
+    out, count, _allowed, _unmatched = redact_detailed(text)
+    return out, count
+
+
+def redact_detailed(text: str,
+                    allow: Sequence[str] = ()
+                    ) -> Tuple[str, int, int, List[str]]:
+    """redact() with an explicit allow-list for `redact --allow`.
+
+    Only the ``key: value`` / ``key = value`` shapes can be allow-listed,
+    and only when the key matches an entry in *allow* (case- and
+    separator-insensitive: api_key / api-key / apikey are one family).
+    Well-known token shapes (sk-…/ghp_…/AKIA…/xox…) are NEVER allowable.
+    Returns (text, redacted_count, allowed_count, unmatched_allow_keys) —
+    unmatched = allow entries that never matched a single occurrence.
+    """
+    allow_families = {_key_family(k) for k in allow}
+    matched_families: set = set()
     count = 0
+    allowed = 0
 
     def repl_value(m: "re.Match[str]") -> str:  # type: ignore[name-defined]
-        nonlocal count
-        count += 1
+        nonlocal count, allowed
         quoted = m.group(3)
-        if quoted[:1] in "\"'":
-            inner = quoted[1:-1]
-        else:
-            inner = quoted
+        inner = quoted[1:-1] if quoted[:1] in "\"'" else quoted
+        family = _key_family(m.group(1))
+        if family in allow_families:
+            allowed += 1
+            matched_families.add(family)
+            return m.group(0)
+        count += 1
         return m.group(1) + m.group(2) + _redact_marker(inner)
 
     def repl_shape(m: "re.Match[str]") -> str:  # type: ignore[name-defined]
@@ -1101,7 +1329,9 @@ def redact(text: str) -> Tuple[str, int]:
 
     out = _REDACT_RULES[0][0].sub(repl_value, text)
     out = _REDACT_RULES[1][0].sub(repl_shape, out)
-    return out, count
+    unmatched = sorted(k for k in allow
+                       if _key_family(k) not in matched_families)
+    return out, count, allowed, unmatched
 
 # ---------------------------------------------------------------------
 # module: ctxtrim.budget
@@ -1231,6 +1461,8 @@ class Journal:
     """Append-only JSONL journal with a SHA-256 hash chain."""
 
     def __init__(self, path: str) -> None:
+        """Open (not create) a journal at *path*; the chain position is
+        recomputed lazily from the existing file on the first append."""
         self.path = path
         self._prev: Optional[str] = None
         self._seq = 0
@@ -1254,6 +1486,7 @@ class Journal:
     def append(self, kind: str, params: Optional[Dict[str, Any]] = None,
                input_sha256: str = "", output_sha256: str = "",
                extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Append one hash-chained journal entry and return it."""
         if self._prev is None:
             self._load_tail()
         assert self._prev is not None
@@ -1559,6 +1792,7 @@ def run_check(profile: str = "balanced", budget: int = 2000) -> Tuple[bool, str]
 
 def format_report(rows: List[Dict[str, Any]], profile: str,
                   budget: int) -> str:
+    """Render bench rows as a fixed-width text table with a header."""
     header = "{:<20}{:>10}{:>10}{:>9}{:>7}{:>9}".format(
         "workload", "orig", "ctxtrim", "saved%", "steps", "ms")
     out = ["ctxtrim bench  (profile={}, budget={})".format(profile, budget),
@@ -1573,6 +1807,7 @@ def format_report(rows: List[Dict[str, Any]], profile: str,
 
 
 def bench_main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - CLI path
+    """CLI entry for `ctxtrim bench`; returns a process exit code."""
     import argparse
     p = argparse.ArgumentParser(prog="ctxtrim bench")
     p.add_argument("--profile", default="balanced")
@@ -1705,6 +1940,7 @@ def _fish(prog: str) -> str:
 
 
 def generate(shell: str, prog: str = "ctxtrim") -> str:
+    """Return the completion script for `shell` (bash/zsh/fish)."""
     shells = {"bash": _bash, "zsh": _zsh, "fish": _fish}
     if shell not in shells:
         raise ValueError("unknown shell: {} (expected bash, zsh or fish)".format(shell))
@@ -1715,6 +1951,7 @@ SHELLS = ("bash", "zsh", "fish")
 
 
 def completions_main(argv: List[str]) -> int:
+    """CLI entry for `ctxtrim completions`; returns a process exit code."""
     if not argv or argv[0] in ("-h", "--help"):
         print("usage: ctxtrim completions {bash|zsh|fish}")
         return 0
@@ -1746,7 +1983,7 @@ Protocol notes:
 import hashlib
 import json
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, IO, List, Optional
 
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -1956,7 +2193,8 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return err(-32601, "method not found: {}".format(method))
 
 
-def serve(stdin=None, stdout=None) -> int:
+def serve(stdin: Optional[IO[str]] = None,
+          stdout: Optional[IO[str]] = None) -> int:
     """Serve MCP over newline-delimited JSON-RPC on stdio until EOF."""
     fin = stdin if stdin is not None else sys.stdin
     fout = stdout if stdout is not None else sys.stdout
@@ -1990,21 +2228,24 @@ Exit codes:
 """
 
 import argparse
+import codecs
 import difflib
 import fnmatch
 import hashlib
 import json
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
 
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
-SUBCOMMANDS = ("shrink", "audit", "redact", "verify", "split", "bench",
-               "serve", "completions", "demo", "init")
+SUBCOMMANDS = ("shrink", "why", "audit", "redact", "verify", "rules",
+               "split", "bench", "serve", "completions", "demo", "init")
 
 _WRITE_HELP = (
-    "write the result to FILE instead of stdout (UTF-8, line endings kept)")
+    "also write the result to FILE (UTF-8, line endings kept; stdout keeps "
+    "receiving the output as usual)")
 
 _DEFAULT_OVERVIEW = """
 ctxtrim {version} — deterministic context middleware for coding agents.
@@ -2024,7 +2265,7 @@ More: ctxtrim --help   |   https://github.com/jsk-hash/ctxtrim
 
 _EXAMPLES = """examples:
   ctxtrim shrink build.log --profile balanced
-  cat tool_output.json | ctxtrim shrink - --auto --budget 2000
+  cat tool_output.json | ctxtrim shrink - --profile auto --budget 2000
   ctxtrim shrink pytest.log --preview 10 --stats-only
   ctxtrim shrink logs/ --ext log,txt --in-place     batch, in place
   ctxtrim shrink --stream < huge.log                bounded memory
@@ -2055,9 +2296,42 @@ def _sha256(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8", "replace")).hexdigest()
 
 
-def _read(path: str) -> str:
+def _dump_json(obj: Any, compact: bool = False) -> str:
+    """Serialize a report; --compact yields exactly one line with identical
+    data (json.loads of both forms compares equal)."""
+    if compact:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+def _encoding_arg(args: argparse.Namespace) -> Optional[str]:
+    """Resolve --encoding to its canonical codec name; exit 3 on an unknown
+    codec or a non-text codec (base64/hex/zlib/... transform bytes, they are
+    not input transcodes). Returns None when no explicit encoding was
+    requested (the default path stays byte-for-byte as before)."""
+    enc = getattr(args, "encoding", None)
+    if not enc:
+        return None
+    try:
+        info = codecs.lookup(enc)
+    except LookupError:
+        print("error: unknown --encoding codec: {}".format(enc),
+              file=sys.stderr)
+        sys.exit(3)
+    if not getattr(info, "_is_text_encoding", True):
+        print("error: --encoding must be a text codec, not a bytes "
+              "transform: {}".format(enc), file=sys.stderr)
+        sys.exit(3)
+    return info.name
+
+
+def _read(path: str, encoding: Optional[str] = None) -> str:
     # newline="" keeps CRLF line endings intact (default translation to LF
     # would silently defeat the CRLF-aware pipeline)
+    if encoding:
+        # explicit opt-in transcode: decode raw bytes with the given codec
+        with open(path, "rb") as fh:
+            return fh.read().decode(encoding, "replace")
     with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
         return fh.read()
 
@@ -2068,22 +2342,24 @@ def _write(path: str, text: str) -> None:
         fh.write(text)
 
 
-def _read_stdin() -> str:
+def _read_stdin(encoding: Optional[str] = None) -> str:
     """Read stdin raw (bypassing universal-newline translation) so CRLF
     input survives, then decode."""
     data = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else b""
-    return data.decode("utf-8", "replace")
+    return data.decode(encoding, "replace") if encoding \
+        else data.decode("utf-8", "replace")
 
 
 def _read_input(args: argparse.Namespace) -> Optional[str]:
     """Read from the given path ('-' = stdin), explicit --stdin, or
     auto-detect a pipe: no path + non-TTY stdin reads stdin, ripgrep-style."""
+    encoding = _encoding_arg(args)
     if getattr(args, "stdin", False):
-        return _read_stdin()
+        return _read_stdin(encoding)
     if args.path:
         if args.path == "-":
-            return _read_stdin()
-        return _read(args.path)
+            return _read_stdin(encoding)
+        return _read(args.path, encoding)
     try:
         tty = sys.stdin.isatty()
     except (AttributeError, ValueError):  # closed/replaced stdin
@@ -2115,9 +2391,16 @@ def _print_preview(text: str, limit: int) -> None:
 
 
 def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None:
-    """Honor -o/--out and --in-place; confirm on stderr unless quiet."""
+    """Honor -o/--out and --in-place; confirm on stderr unless quiet. With
+    --encoding the write-back is always UTF-8 — say so unless quiet."""
     out_path = getattr(args, "out", None)
     in_place = getattr(args, "in_place", False)
+    if not (in_place or out_path):
+        return
+    enc = getattr(args, "encoding", None)
+    if enc and not args.quiet:
+        print("ctxtrim: decoded as {} — written back as UTF-8".format(
+            enc), file=sys.stderr)
     if in_place:
         if label in ("<stdin>", "-"):
             print("error: --in-place needs a real file, not stdin", file=sys.stderr)
@@ -2132,10 +2415,106 @@ def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None
 
 
 def _shrink_one(text: str, args: argparse.Namespace) -> Any:
+    skip = getattr(args, "skip_names", None) or ()
     if getattr(args, "budget_tokens", None):
         return compress_to_token_budget(text, args.budget_tokens,
                                         profile=args.profile)
-    return compress(text, budget=args.budget, profile=args.profile)
+    return compress(text, budget=args.budget, profile=args.profile, skip=skip)
+
+
+def _parse_skip(raw: Optional[str]) -> Optional[List[str]]:
+    """Parse --skip NAME[,NAME]; returns None when unset. Errors exit 3
+    (unknown names and empty values like \",\" alike)."""
+    if raw is None:
+        return None
+    names = [s.strip() for s in raw.split(",") if s.strip()]
+    if not names:
+        print("error: --skip needs at least one strategy name (valid: {})"
+              .format(", ".join(STRATEGY_NAMES)), file=sys.stderr)
+        sys.exit(3)
+    known = set(STRATEGY_NAMES)
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        print("error: unknown strategy: {} (valid: {})".format(
+            ", ".join(unknown), ", ".join(STRATEGY_NAMES)), file=sys.stderr)
+        sys.exit(3)
+    return names
+
+
+_ERROR_LINE_RE = re.compile(r"(?i)\b(error|fatal|exception|traceback|panic)\b")
+
+# the CLI's display sanitation reuses strategies.ANSI_RE + sanitize_text so
+# the digest card, audit --explain and SARIF messages never drift from the
+# compression engine's own ANSI handling
+
+
+def _sniff_kind(text: str) -> str:
+    """Deterministic content-kind sniff for the --digest-only card."""
+    s = text.lstrip()
+    if s[:1] in ("{", "["):
+        try:
+            json.loads(text)
+            return "json"
+        except ValueError:
+            pass
+    if sniff_jsonish(text):
+        return "ndjson"
+    for ln in text.split("\n")[:5]:
+        if ln.startswith(("--- a/", "+++ b/", "@@ ", "diff --git ")):
+            return "diff"
+    return "text"
+
+
+def _digest_card(text: str) -> Dict[str, Any]:
+    """Fixed-shape digest card: what is this, how big, where are the errors.
+    Error lines are sanitized (ANSI + control characters stripped) so a
+    hostile log cannot fake card content."""
+    raw_lines = text.split("\n")
+    n_lines = len(raw_lines) - (1 if text.endswith("\n") else 0)
+    stripped = [(i + 1, sanitize_text(ln))
+                for i, ln in enumerate(raw_lines)]
+    error_lines = [(n, ln) for n, ln in stripped if _ERROR_LINE_RE.search(ln)]
+    return {
+        "kind": _sniff_kind(text),
+        "chars": len(text),
+        "lines": n_lines,
+        "tokens": estimate_tokens(text),
+        "sha256_16": _sha256(text)[:16],
+        "error_count": len(error_lines),
+        "errors": [{"line": n, "text": ln[:200]} for n, ln in error_lines[-5:]],
+    }
+
+
+def _print_digest_card(card: Dict[str, Any]) -> None:
+    print("kind: {} | {} chars | {} lines | ~{} tokens | sha256:{}".format(
+        card["kind"], card["chars"], card["lines"], card["tokens"],
+        card["sha256_16"]))
+    if not card["error_count"]:
+        print("errors: none")
+        return
+    print("errors: {} matching line(s), last {}:".format(
+        card["error_count"], len(card["errors"])))
+    for e in card["errors"]:
+        print("  L{}: {}".format(e["line"], e["text"]))
+
+
+def _print_unified_diff(before: str, after: str) -> None:
+    """before/after unified diff (context 2). CRLF input is normalized to LF
+    for the diff so line endings never mix."""
+    had_crlf = "\r\n" in before
+    if had_crlf:
+        before = before.replace("\r\n", "\n")
+        after = after.replace("\r\n", "\n")
+        print("ctxtrim diff: CRLF input normalized to LF for the diff",
+              file=sys.stderr)
+    lines = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                      fromfile="original", tofile="shrunk",
+                                      lineterm="", n=2))
+    if lines:
+        for ln in lines:
+            print(ln)
+    else:
+        print("[ctxtrim diff: no changes]")
 
 
 def _load_ignore_patterns(root: str) -> List[str]:
@@ -2202,10 +2581,11 @@ def _shrink_dir(args: argparse.Namespace) -> int:
     rows: List[Dict[str, Any]] = []
     total_before = total_after = 0
     journal = Journal(args.journal) if args.journal else None
+    encoding = _encoding_arg(args)
     for full in files:
         rel = os.path.relpath(full, root).replace(os.sep, "/")
         try:
-            text = _read(full)
+            text = _read(full, encoding)
         except OSError as exc:
             print("ctxtrim: skipped {} ({})".format(rel, exc), file=sys.stderr)
             continue
@@ -2228,12 +2608,14 @@ def _shrink_dir(args: argparse.Namespace) -> int:
                      "final_chars": len(res.text),
                      "ratio": round(res.ratio, 4), "steps": res.trail()})
     if args.json:
-        print(json.dumps({"root": root, "files": rows,
-                          "original_chars": total_before,
-                          "final_chars": total_after,
-                          "profile": args.profile,
-                          "ctxtrim_version": __version__},
-                         ensure_ascii=False, indent=2))
+        report: Dict[str, Any] = {
+            "root": root, "files": rows,
+            "original_chars": total_before, "final_chars": total_after,
+            "profile": args.profile, "ctxtrim_version": __version__,
+        }
+        if encoding:
+            report["encoding"] = encoding
+        print(_dump_json(report, getattr(args, "compact", False)))
         return 0
     if not rows:
         print("no matching files under {} (hint: --ext log,txt,json)".format(root))
@@ -2260,12 +2642,82 @@ def _shrink_dir(args: argparse.Namespace) -> int:
     return 0
 
 
+STREAM_STRATEGY_NAMES = ("ansi_strip", "log_dedupe", "ws_normalize")
+
+
+def _stream_preflight(args: argparse.Namespace) -> Optional[str]:
+    """Shared --stream conflict checks (called from main's stream dispatch).
+    Returns an error message or None; sets args.skip_names on success."""
+    if getattr(args, "diff", False):
+        return "--stream cannot be combined with --diff (diffs need the " \
+               "whole text); drop --stream"
+    if getattr(args, "digest_only", False):
+        return "--stream cannot be combined with --digest-only; drop --stream"
+    if getattr(args, "wrap", None) is not None:
+        return "--stream cannot be combined with --wrap; drop --stream"
+    skip = _parse_skip(getattr(args, "skip", None))
+    non_stream = [n for n in (skip or []) if n not in STREAM_STRATEGY_NAMES]
+    if non_stream:
+        return ("--stream only supports skipping stream-capable strategies "
+                "({},); got: {} — drop --stream for non-stream strategies"
+                .format("/".join(STREAM_STRATEGY_NAMES), ", ".join(non_stream)))
+    args.skip_names = skip or []
+    return None
+
+
 def _cmd_shrink(args: argparse.Namespace) -> int:
+    if args.compact and not args.json:
+        print("error: --compact needs --json", file=sys.stderr)
+        return 2
+    encoding = _encoding_arg(args)
+    skip = _parse_skip(getattr(args, "skip", None))
+    args.skip_names = skip or []
+    label = args.path if args.path else "<stdin>"
+    # every mode-changing combination must be explicit, never silently ignored
+    if args.digest_only and (args.preview is not None or args.stats_only):
+        print("error: --digest-only is mutually exclusive with --preview "
+              "and --stats-only", file=sys.stderr)
+        return 3
+    if args.digest_only and (args.out or args.in_place):
+        print("error: --digest-only cannot be combined with -o/--out or "
+              "--in-place", file=sys.stderr)
+        return 3
+    if args.digest_only and args.wrap is not None:
+        print("error: --digest-only cannot be combined with --wrap",
+              file=sys.stderr)
+        return 3
+    if args.diff and args.json:
+        print("error: --diff cannot be combined with --json", file=sys.stderr)
+        return 3
+    if args.diff and (args.out or args.in_place):
+        print("error: --diff cannot be combined with -o/--out or --in-place",
+              file=sys.stderr)
+        return 3
+    if args.diff and args.wrap is not None:
+        print("error: --diff cannot be combined with --wrap", file=sys.stderr)
+        return 3
+    if args.wrap is not None and args.json:
+        print("error: --wrap cannot be combined with --json", file=sys.stderr)
+        return 3
     if args.path and os.path.isdir(args.path):
+        for flag, name in ((args.digest_only, "--digest-only"),
+                           (args.diff, "--diff"),
+                           (args.wrap, "--wrap")):
+            if flag is not None and flag is not False:
+                print("error: {} is single-file only; directory batching "
+                      "does not support it".format(name), file=sys.stderr)
+                return 3
         return _shrink_dir(args)
     text = _read_input(args)
     if text is None:
         return 3
+    if args.diff:
+        n_lines = text.count("\n") + 1
+        if len(text) > 2 * 1024 * 1024 or n_lines > 50000:
+            print("error: --diff needs the whole text in memory ({} chars, "
+                  "{} lines); use --preview for large inputs".format(
+                      len(text), n_lines), file=sys.stderr)
+            return 3
 
     # optional safety gate: audit the input before anything enters a context
     if args.audit or args.max_risk is not None:
@@ -2279,10 +2731,56 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
                 score, args.max_risk), file=sys.stderr)
             return 4
 
-    res = _shrink_one(text, args)
-    label = args.path if args.path else "<stdin>"
+    if args.digest_only:
+        card = _digest_card(text)
+        if args.json:
+            print(_dump_json(card, args.compact))
+        else:
+            _print_digest_card(card)
+        return 0
+    if args.diff:
+        res = _shrink_one(text, args)
+        _print_unified_diff(text, res.text)
+        if not args.quiet:
+            print("---", file=sys.stderr)
+            print("ctxtrim: {} | steps: {}".format(
+                res.summary(), "; ".join(
+                    "{}: {}->{} ({})".format(s.strategy, s.before, s.after, s.note)
+                    for s in res.steps)), file=sys.stderr)
+        return 0
+    try:
+        res = _shrink_one(text, args)
+    except ValueError as exc:
+        print("error: {}".format(exc), file=sys.stderr)
+        return 3
+    # --wrap: frame the output as untrusted (labelled, with a digest of the
+    # body). Default label = the input path (stdin: <stdin>). Honest limit:
+    # it cannot stop a forged end marker inside the body itself — treat the
+    # frame as a hint, not a guarantee.
+    final_text = res.text
+    if args.wrap is not None:
+        wrap_label = args.wrap or (args.path if args.path and args.path != "-"
+                                   else "<stdin>")
+        if args.wrap:
+            # an explicitly chosen label must not carry the marker namespace
+            lowered = wrap_label.lower()
+            if "ctxtrim" in lowered or "untrusted" in lowered:
+                print("error: --wrap LABEL must not contain 'ctxtrim' or "
+                      "'untrusted' (it would collide with the marker "
+                      "namespace)", file=sys.stderr)
+                return 3
+        else:
+            # a default label derived from the path can't help containing
+            # those words — neutralize them instead of refusing
+            lowered = wrap_label.lower()
+            wrap_label = re.sub("ctxtrim", "ctx_trim", wrap_label,
+                                flags=re.IGNORECASE)
+            if "untrusted" in lowered:
+                wrap_label = re.sub("untrusted", "un_trusted", wrap_label,
+                                    flags=re.IGNORECASE)
+        final_text = _wrap_untrusted(res.text, wrap_label)
     if args.json:
-        print(json.dumps({
+        report: Dict[str, Any] = {
             "path": label,
             "profile": args.profile,
             "ctxtrim_version": __version__,
@@ -2295,21 +2793,30 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
             "output_sha256": _sha256(res.text),
             "steps": res.trail(),
             "text": res.text,
-        }, ensure_ascii=False, indent=2))
+        }
+        if encoding:
+            report["encoding"] = encoding
+        if skip:
+            report["skipped"] = list(skip)
+        print(_dump_json(report, args.compact))
     else:
         if args.stats_only:
             print(res.summary())
         else:
-            _print_shrink_text(res, args)
+            _print_shrink_text(final_text, args)
     if args.out or args.in_place:
-        _maybe_write_output(args, res.text, label)
+        _maybe_write_output(args, final_text, label)
     if args.journal:
+        extra: Dict[str, Any] = {"path": label, "ratio": round(res.ratio, 4)}
+        if args.wrap is not None:
+            extra["body_sha256"] = _sha256(res.text)
         Journal(args.journal).append(
             kind="shrink",
             params={"profile": args.profile, "budget": args.budget,
                     "budget_tokens": getattr(args, "budget_tokens", None)},
-            input_sha256=_sha256(text), output_sha256=_sha256(res.text),
-            extra={"path": label, "ratio": round(res.ratio, 4)})
+            # hash what was actually emitted (the framed text with --wrap)
+            input_sha256=_sha256(text), output_sha256=_sha256(final_text),
+            extra=extra)
     if not args.quiet:
         print("---", file=sys.stderr)
         print("ctxtrim: {} | steps: {}".format(
@@ -2321,16 +2828,40 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_shrink_text(res: Any, args: argparse.Namespace) -> None:
+def _print_shrink_text(text: str, args: argparse.Namespace) -> None:
     if args.preview is not None:
-        _print_preview(res.text, args.preview)
-        print("output sha256: {}".format(_sha256(res.text)))
+        _print_preview(text, args.preview)
+        print("output sha256: {}".format(_sha256(text)))
     else:
-        print(res.text)
+        print(text)
+
+
+def _wrap_untrusted(text: str, label: str) -> str:
+    """Frame *text* with untrusted begin/end markers. The begin marker
+    carries the body's sha256 prefix and line count so the frame can be
+    checked against the body it wraps. The label is sanitized and stripped
+    of marker-breaking characters (] [ and newlines) so a crafted --wrap
+    label cannot forge an end marker inside the begin line."""
+    label = sanitize_text(label)
+    for ch in "[]\r\n":
+        label = label.replace(ch, "_")
+    if not label:
+        label = "untrusted"
+    body_lines = len(text.split("\n")) - (1 if text.endswith("\n") else 0)
+    begin = "[ctxtrim untrusted begin {0} sha256:{1} lines:{2}]".format(
+        label, _sha256(text)[:16], body_lines)
+    end = "[ctxtrim untrusted end {0}]".format(label)
+    out = begin + "\n" + text
+    if not out.endswith("\n"):
+        out += "\n"
+    return out + end + "\n"
 
 
 def _stream_shrink(args: argparse.Namespace) -> int:
     """Bounded-memory mode: line-local strategies only (documented limit)."""
+    if args.compact and not args.json:
+        print("error: --compact needs --json", file=sys.stderr)
+        return 2
     if args.journal:
         print("ctxtrim warning: --journal is not supported with --stream; "
               "no records written", file=sys.stderr)
@@ -2354,7 +2885,8 @@ def _stream_shrink(args: argparse.Namespace) -> int:
     orig_total = 0
     steps_total = 0
     quiet = args.quiet
-    for chunk in compress_stream(lines_iter(), profile=args.profile):
+    for chunk in compress_stream(lines_iter(), profile=args.profile,
+                                 skip=args.skip_names):
         if args.json:
             print(json.dumps({
                 "original_chars": chunk.original_chars,
@@ -2362,7 +2894,8 @@ def _stream_shrink(args: argparse.Namespace) -> int:
                 "ratio": round(chunk.ratio, 4),
                 "steps": chunk.trail(),
                 "text": chunk.text,
-            }, ensure_ascii=False))
+            }, ensure_ascii=False,
+                separators=(",", ":") if args.compact else None))
         elif args.stats_only:
             print(chunk.summary())
         else:
@@ -2379,21 +2912,171 @@ def _stream_shrink(args: argparse.Namespace) -> int:
     return 0
 
 
+SEVERITY_TO_SARIF = {"low": "note", "medium": "warning", "high": "error"}
+
+
+_EXPLAIN_LINE_MAX = 240
+
+
+def _explain_line(line: str) -> str:
+    """Sanitize a context line, then truncate at a visible marker — never
+    silently."""
+    clean = sanitize_text(line)
+    if len(clean) > _EXPLAIN_LINE_MAX:
+        return clean[:_EXPLAIN_LINE_MAX] + "…[+{} chars]".format(
+            len(clean) - _EXPLAIN_LINE_MAX)
+    return clean
+
+
+def _explain_finding(text: str, findings: List[Any], index: int) -> int:
+    """`audit --explain N`: context, rule detail and hint for the Nth
+    finding (1-based output order). Lines are sanitized so a hostile log
+    cannot fake the explanation; all hit lines are re-scanned from the
+    text (Finding.lines caps at 5)."""
+    if index < 1 or index > len(findings):
+        print("error: --explain N is out of range: this report has {} "
+              "finding(s), asked for {}".format(len(findings), index),
+              file=sys.stderr)
+        return 3
+    f = findings[index - 1]
+    rule = next((r for r in rules_table() if r["id"] == f.rule), None)
+    regex_src = next((src for rid, src in rule_patterns() if rid == f.rule), "")
+    print("finding {} of {} — [{}] {}".format(
+        index, len(findings), f.severity.upper(), f.rule))
+    hit_lines = all_hit_lines(text, f.rule)
+    shown_lines = hit_lines[:200]
+    more = len(hit_lines) - len(shown_lines)
+    print("hits: {} occurrence(s) on line(s): {}{}".format(
+        f.count, ",".join(map(str, shown_lines)),
+        " …+{} more".format(more) if more > 0 else ""))
+    print("hint: {}".format(f.hint))
+    print("regex: {}".format(regex_src))
+    all_lines = text.split("\n")
+    shown = 0
+    for n in shown_lines:
+        if shown >= 3:
+            print("  ... ({} more hit line(s) omitted)".format(
+                len(shown_lines) - shown))
+            break
+        print("context around line {}:".format(n))
+        lo = max(1, n - 2)
+        hi = min(len(all_lines), n + 2)
+        for m in range(lo, hi + 1):
+            mark = ">" if m == n else " "
+            print("  {} {:>5}| {}".format(mark, m, _explain_line(all_lines[m - 1])))
+        shown += 1
+    if rule:
+        print("severity: {} | this rule is reported by `ctxtrim rules` too".format(
+            rule["severity"]))
+    return 0
+
+
+_SARIF_URI_SAFE = set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "-._~/")
+
+
+def _sarif_uri(path: Optional[str]) -> str:
+    """SARIF artifactLocation.uri: forward slashes + minimal percent
+    encoding, hand-rolled (the http-client module is banned in this
+    package). stdin gets the conventional 'stdin' URI."""
+    if not path or path in ("-", "<stdin>"):
+        return "stdin"
+    p = path.replace("\\", "/")
+    out = []
+    for ch in p:
+        if ch in _SARIF_URI_SAFE:
+            out.append(ch)
+        else:
+            out.extend("%%%02X" % b for b in ch.encode("utf-8"))
+    return "".join(out)
+
+
+def _sarif_report(args: argparse.Namespace, text: str,
+                  findings: List[Any], suppressed: int) -> Dict[str, Any]:
+    """SARIF 2.1.0 view of an audit run. $schema is a plain string (no
+    network fetch); rule ids are prefixed ctxtrim/; message text is
+    sanitized; artifact URIs are forward-slash + percent-encoded and every
+    hit line gets its own location. Exit-code semantics are unchanged."""
+    rules_rows = rules_table()
+    rules_json = [{
+        "id": "ctxtrim/" + r["id"],
+        "shortDescription": {"text": r["hint"]},
+        "defaultConfiguration": {"level": SEVERITY_TO_SARIF[r["severity"]]},
+        "properties": {"severity": r["severity"]},
+    } for r in rules_rows]
+    uri = _sarif_uri(getattr(args, "path", None))
+    results = []
+    for f in findings:
+        idx = next((i for i, r in enumerate(rules_rows) if r["id"] == f.rule), 0)
+        locations = [{"physicalLocation": {
+            "artifactLocation": {"uri": uri},
+            "region": {"startLine": line},
+        }} for line in (all_hit_lines(text, f.rule) or [1])]
+        results.append({
+            "ruleId": "ctxtrim/" + f.rule,
+            "ruleIndex": idx,
+            "level": SEVERITY_TO_SARIF[f.severity],
+            "message": {"text": sanitize_text(
+                "rule {} hit {} time(s) on line(s) {}".format(
+                    f.rule, f.count, ",".join(map(str, f.lines))))},
+            "locations": locations,
+        })
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "ctxtrim",
+                "version": __version__,
+                "informationUri": "https://github.com/jsk-hash/ctxtrim",
+                "rules": rules_json,
+            }},
+            "results": results,
+            "properties": {"suppressed": suppressed},
+        }],
+    }
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
+    # --sarif is a JSON output mode: it may take --compact, but not --json
+    if args.compact and not (args.json or args.sarif):
+        print("error: --compact needs --json (or --sarif)", file=sys.stderr)
+        return 2
+    if args.sarif and args.json:
+        print("error: --sarif cannot be combined with --json", file=sys.stderr)
+        return 3
+    if args.explain is not None and args.json:
+        print("error: --explain cannot be combined with --json", file=sys.stderr)
+        return 3
+    if args.sarif and args.explain is not None:
+        print("error: --sarif cannot be combined with --explain", file=sys.stderr)
+        return 3
     text = _read_input(args)
     if text is None:
         return 3
     findings, suppressed = audit_detailed(text, min_severity=args.min_severity)
     score = risk_score(findings)
     label = risk_label(score)
-    if args.json:
-        print(json.dumps({
+    if args.explain is not None:
+        code = _explain_finding(text, findings, args.explain)
+        if code:
+            return code
+    elif args.sarif:
+        print(_dump_json(_sarif_report(args, text, findings, suppressed),
+                         args.compact))
+    elif args.json:
+        report: Dict[str, Any] = {
             "path": args.path or "<stdin>",
             "risk_score": score,
             "risk_label": label,
             "findings": [f.as_dict() for f in findings],
             "suppressed_hits": suppressed,
-        }, ensure_ascii=False, indent=2))
+        }
+        encoding = _encoding_arg(args)
+        if encoding:
+            report["encoding"] = encoding
+        print(_dump_json(report, args.compact))
     else:
         print("ctxtrim audit: risk score {}/100 ({})".format(score, label))
         if not findings:
@@ -2412,20 +3095,115 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 2 if trip else 0
 
 
-def _cmd_redact(args: argparse.Namespace) -> int:
+def _cmd_why(args: argparse.Namespace) -> int:
+    """Explain, strategy by strategy, why the text shrinks (or doesn't).
+    Default mode replays the real compress() pipeline (its numbers match
+    `shrink --json` step for step); --all judges every strategy
+    independently against the original text (labelled as such)."""
+    if args.compact and not args.json:
+        print("error: --compact needs --json", file=sys.stderr)
+        return 2
     text = _read_input(args)
     if text is None:
         return 3
-    out, count = redact(text)
+    encoding = _encoding_arg(args)
+    skip = _parse_skip(getattr(args, "skip", None)) or []
+    resolved = resolve_profile(text, args.budget)
+    # report the profile the pipeline actually replays (auto -> resolved)
+    effective = resolved if args.profile == "auto" else args.profile
+    if args.all:
+        mode = "independent"
+        entries = explain_strategies(text, profile="all", mode="independent")
+    else:
+        mode = "pipeline"
+        try:
+            entries = explain_strategies(text, profile=args.profile,
+                                         budget=args.budget, mode="pipeline",
+                                         skip=skip)
+        except ValueError as exc:
+            print("error: {}".format(exc), file=sys.stderr)
+            return 3
     label = args.path if args.path else "<stdin>"
     if args.json:
-        print(json.dumps({
+        report: Dict[str, Any] = {
+            "path": label,
+            "mode": mode,
+            "profile": effective,
+            "all_strategies": bool(args.all),
+            "original_chars": len(text),
+            "est_tokens": estimate_tokens(text),
+            "strategies": entries,
+        }
+        if skip:
+            report["skipped"] = list(skip)
+        if encoding:
+            report["encoding"] = encoding
+        print(_dump_json(report, args.compact))
+        return 0
+    if args.all:
+        scope = ("all strategies, each judged independently against the "
+                 "original text (not pipeline numbers)")
+    else:
+        scope = ("pipeline replay of profile {}{} (numbers match shrink)"
+                 .format(effective,
+                         " (auto resolved)" if args.profile == "auto" else ""))
+    print("ctxtrim why: {} | {} | {} chars".format(label, scope, len(text)))
+    for e in entries:
+        state = "HIT   {} -> {}".format(e["before"], e["after"]) \
+            if e["triggered"] else "miss"
+        profiles = "/".join(e["profiles"]) if e["profiles"] else "-"
+        print("  {:<16} [{:<4}] {:<28} {}".format(
+            e["strategy"], e["kind"], state, profiles))
+        if e["note"]:
+            print("  {:<16} {}".format("", e["note"]))
+    return 0
+
+
+def _parse_allow(raw: Optional[str]) -> Optional[List[str]]:
+    """Parse --allow KEY[,KEY]; None when unset, exit 3 on an empty value."""
+    if raw is None:
+        return None
+    keys = [s.strip() for s in raw.split(",") if s.strip()]
+    if not keys:
+        print("error: --allow needs at least one key name", file=sys.stderr)
+        sys.exit(3)
+    return keys
+
+
+def _cmd_redact(args: argparse.Namespace) -> int:
+    if args.compact and not args.json:
+        print("error: --compact needs --json", file=sys.stderr)
+        return 2
+    text = _read_input(args)
+    if text is None:
+        return 3
+    allow = _parse_allow(getattr(args, "allow", None)) or []
+    out, count, allowed, unmatched = redact_detailed(text, allow=allow)
+    label = args.path if args.path else "<stdin>"
+    if allowed and not args.quiet:
+        print("ctxtrim redact: {} occurrence(s) allow-listed by key(s): {} "
+              "(token shapes are never allowable)".format(
+                  allowed, ", ".join(allow)), file=sys.stderr)
+    if unmatched and not args.quiet:
+        print("ctxtrim warning: no key:value occurrence matched --allow "
+              "key(s): {}".format(", ".join(unmatched)), file=sys.stderr)
+    if args.json:
+        report: Dict[str, Any] = {
             "path": label,
             "redacted": count,
+            "allowed": allowed,
             "input_sha256": _sha256(text),
             "output_sha256": _sha256(out),
             "text": out,
-        }, ensure_ascii=False, indent=2))
+        }
+        if allow:
+            report["allow"] = list(allow)
+        if unmatched:
+            report["unmatched_allow_keys"] = unmatched
+        encoding = _encoding_arg(args)
+        if encoding:
+            report["encoding"] = encoding
+        print(_dump_json(report, args.compact))
     else:
         print(out)
         if not args.quiet:
@@ -2434,6 +3212,26 @@ def _cmd_redact(args: argparse.Namespace) -> int:
                   "sha256 markers".format(count), file=sys.stderr)
     if args.out or args.in_place:
         _maybe_write_output(args, out, label)
+    return 0
+
+
+def _cmd_rules(args: argparse.Namespace) -> int:
+    """List every audit rule (id, severity, hint) for humans and platforms."""
+    if args.compact and not args.json:
+        print("error: --compact needs --json", file=sys.stderr)
+        return 2
+    table = rules_table()
+    if args.json:
+        print(_dump_json({"ctxtrim_version": __version__, "rules": table},
+                         args.compact))
+        return 0
+    print("{:<24}{:<10}{}".format("rule", "severity", "hint"))
+    print("-" * 78)
+    for r in table:
+        print("{:<24}{:<10}{}".format(r["id"], r["severity"], r["hint"]))
+    print("-" * 78)
+    print("{} rule(s); heuristics only — not a guarantee. "
+          "Suppress per line with ctxtrim:ignore".format(len(table)))
     return 0
 
 
@@ -2601,6 +3399,7 @@ class _BenchAction(argparse.Action):
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level argparse parser for all subcommands."""
     p = argparse.ArgumentParser(
         prog="ctxtrim",
         description="Deterministic context middleware: shrink tool outputs, "
@@ -2626,6 +3425,27 @@ def build_parser() -> argparse.ArgumentParser:
                     default=None,
                     help="strategy set; auto sniffs content (default: auto)")
     sp.add_argument("--json", action="store_true", help="machine-readable report")
+    sp.add_argument("--compact", action="store_true",
+                    help="with --json: one-line output (json.loads-equal)")
+    sp.add_argument("--skip", default=None, metavar="NAME[,NAME]",
+                    help="skip strategies by name (valid: {})".format(
+                        ",".join(STRATEGY_NAMES)))
+    sp.add_argument("--digest-only", action="store_true",
+                    help="print a fixed-shape card instead of the shrunk text: "
+                         "kind, size, sha256, last errors")
+    sp.add_argument("--diff", action="store_true",
+                    help="print a before/after unified diff (context 2) "
+                         "instead of the shrunk text")
+    sp.add_argument("--wrap", nargs="?", const="", default=None,
+                    metavar="LABEL",
+                    help="frame the output as untrusted: [ctxtrim untrusted "
+                         "begin/end LABEL] markers; LABEL defaults to the "
+                         "input path (stdin: <stdin>); begin carries the "
+                         "body's sha256 prefix and line count. Note: cannot "
+                         "stop a forged end marker inside the body itself")
+    sp.add_argument("--encoding", default=None, metavar="CODEC",
+                    help="explicit opt-in input transcode, e.g. gbk, "
+                         "shift_jis (default: UTF-8, byte-identical path)")
     sp.add_argument("--quiet", action="store_true", help="no stderr commentary")
     sp.add_argument("--stats-only", action="store_true",
                     help="print only the summary line, not the content")
@@ -2660,8 +3480,40 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: high)")
     ap.add_argument("--show-suppressed", action="store_true",
                     help="detail ctxtrim:ignore-suppressed hits")
+    ap.add_argument("--explain", type=int, default=None, metavar="N",
+                    help="show rule, severity, all hit lines, sanitized "
+                         "context (first 3 hits, ±2 lines) and the regex "
+                         "for the Nth finding (1-based output order)")
+    ap.add_argument("--sarif", action="store_true",
+                    help="emit a SARIF 2.1.0 report (severity: "
+                         "note/warning/error); incompatible with --json")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--compact", action="store_true",
+                    help="with --json: one-line output (json.loads-equal)")
+    ap.add_argument("--encoding", default=None, metavar="CODEC",
+                    help="explicit opt-in input transcode, e.g. gbk")
     ap.set_defaults(func=_cmd_audit)
+
+    wp = sub.add_parser("why", help="explain strategy by strategy why the "
+                                    "text shrinks (or not)")
+    wp.add_argument("path", nargs="?", help="input file, or '-' for stdin")
+    wp.add_argument("--stdin", action="store_true")
+    wp.add_argument("--all", action="store_true",
+                    help="judge every strategy independently against the "
+                         "original text (labelled; not pipeline numbers)")
+    wp.add_argument("--profile", choices=["safe", "balanced", "tight", "auto"],
+                    default="auto",
+                    help="replay this profile's pipeline (default: auto)")
+    wp.add_argument("--budget", type=int, default=None, metavar="N",
+                    help="replay the pipeline with this character budget")
+    wp.add_argument("--skip", default=None, metavar="NAME[,NAME]",
+                    help="skip strategies by name (same set as shrink --skip)")
+    wp.add_argument("--json", action="store_true")
+    wp.add_argument("--compact", action="store_true",
+                    help="with --json: one-line output (json.loads-equal)")
+    wp.add_argument("--encoding", default=None, metavar="CODEC",
+                    help="explicit opt-in input transcode, e.g. gbk")
+    wp.set_defaults(func=_cmd_why)
 
     rp = sub.add_parser("redact", help="replace credential-shaped literals "
                                        "with sha256 markers")
@@ -2672,6 +3524,14 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--in-place", action="store_true",
                     help="overwrite the input file with the redacted text")
     rp.add_argument("--json", action="store_true")
+    rp.add_argument("--compact", action="store_true",
+                    help="with --json: one-line output (json.loads-equal)")
+    rp.add_argument("--encoding", default=None, metavar="CODEC",
+                    help="explicit opt-in input transcode, e.g. gbk")
+    rp.add_argument("--allow", default=None, metavar="KEY[,KEY]",
+                    help="allow-list key:value credential shapes by key "
+                         "name, e.g. --allow api_key (sk-/ghp_/AKIA "
+                         "token shapes are NEVER allowable)")
     rp.add_argument("--quiet", action="store_true")
     rp.set_defaults(func=_cmd_redact)
 
@@ -2681,6 +3541,12 @@ def build_parser() -> argparse.ArgumentParser:
     vp.add_argument("--stats", action="store_true",
                     help="also show kind histogram and time span")
     vp.set_defaults(func=_cmd_verify)
+
+    tup = sub.add_parser("rules", help="list all audit rules (id, severity, hint)")
+    tup.add_argument("--json", action="store_true")
+    tup.add_argument("--compact", action="store_true",
+                    help="with --json: one-line output (json.loads-equal)")
+    tup.set_defaults(func=_cmd_rules)
 
     gp = sub.add_parser("split", help="share one budget across several files")
     gp.add_argument("--names", required=True, help="comma-separated item names")
@@ -2752,6 +3618,7 @@ def _apply_config(args: argparse.Namespace) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point; dispatch a subcommand and return its exit code."""
     _utf8_safe_output()
     args_list = list(sys.argv[1:]) if argv is None else list(argv)
     # did-you-mean for typo'd subcommands (exit code stays argparse's 2)
@@ -2796,6 +3663,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 3
                 if args.profile is None:
                     args.profile = "balanced"
+                err = _stream_preflight(args)
+                if err:
+                    print("error: {}".format(err), file=sys.stderr)
+                    return 3
                 return _stream_shrink(args)
         return int(args.func(args))
     except OSError as exc:

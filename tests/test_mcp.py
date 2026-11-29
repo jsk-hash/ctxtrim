@@ -59,7 +59,8 @@ class TestMCPServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             jp = os.path.join(d, "j.jsonl")
             Journal(jp).append(kind="shrink", input_sha256="a"*64, output_sha256="b"*64)
-            content = open(jp, encoding="utf-8").read()
+            with open(jp, encoding="utf-8") as fh:
+                content = fh.read()
         call = {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
                 "params": {"name": "ctxtrim_verify", "arguments": {"content": content}}}
         r = self._session([call])[0]

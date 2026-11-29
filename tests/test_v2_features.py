@@ -364,7 +364,8 @@ class TestJournalExtras(unittest.TestCase):
     def test_verify_text_roundtrip_and_tamper(self):
         j = Journal(self.path)
         j.append(kind="shrink")
-        content = open(self.path, encoding="utf-8").read()
+        with open(self.path, encoding="utf-8") as fh:
+            content = fh.read()
         self.assertTrue(verify_text(content)["ok"])
         self.assertEqual(verify_text(content)["records"], 1)
         bad = content.replace("shrink", "edited")

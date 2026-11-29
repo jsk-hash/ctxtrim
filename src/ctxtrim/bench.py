@@ -130,6 +130,7 @@ def run_check(profile: str = "balanced", budget: int = 2000) -> Tuple[bool, str]
 
 def format_report(rows: List[Dict[str, Any]], profile: str,
                   budget: int) -> str:
+    """Render bench rows as a fixed-width text table with a header."""
     header = "{:<20}{:>10}{:>10}{:>9}{:>7}{:>9}".format(
         "workload", "orig", "ctxtrim", "saved%", "steps", "ms")
     out = ["ctxtrim bench  (profile={}, budget={})".format(profile, budget),
@@ -144,6 +145,7 @@ def format_report(rows: List[Dict[str, Any]], profile: str,
 
 
 def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - CLI path
+    """CLI entry for `ctxtrim bench`; returns a process exit code."""
     import argparse
     p = argparse.ArgumentParser(prog="ctxtrim bench")
     p.add_argument("--profile", default="balanced")

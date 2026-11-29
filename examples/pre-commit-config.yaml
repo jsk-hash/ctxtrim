@@ -1,0 +1,35 @@
+# ctxtrim as a pre-commit hook. Copy this file to .pre-commit-config.yaml:
+#
+#   cp examples/pre-commit-config.yaml .pre-commit-config.yaml
+#   pip install pre-commit && pre-commit install
+#   pre-commit run ctxtrim-audit --all-files
+#
+# Staged log-like files are audited with `ctxtrim audit` (prompt-injection
+# heuristics, so attention rather than a guarantee) and the commit is blocked
+# when a finding is at/above the threshold (default: high). Files are never
+# modified.
+repos:
+  - repo: local
+    hooks:
+      - id: ctxtrim-audit
+        name: ctxtrim audit
+        language: python
+        # Exact ctxtrim release on PyPI, installed into an isolated environment.
+        # Bump in lockstep with releases: the same pin as the default `version`
+        # input of action/ctxtrim-check/action.yml.
+        additional_dependencies: ["ctxtrim==0.1.0"]
+        # Same entry as .pre-commit-hooks.yaml; keep the two identical.
+        entry: >-
+          python -c "import argparse, subprocess, sys;
+          p = argparse.ArgumentParser(add_help=False);
+          p.add_argument('--fail-on', choices=['low', 'medium', 'high']);
+          ns, files = p.parse_known_args();
+          base = [sys.executable, '-m', 'ctxtrim', 'audit'] +
+          (['--fail-on', ns.fail_on] if ns.fail_on else []);
+          codes = [print(f, flush=True) or subprocess.call(base + ['--', f]) for f in files];
+          sys.exit(next((c for c in codes if c), 0))"
+        files: '\.(log|out|err|jsonl|ndjson)(\.\d+)?$'
+        # Lower the threshold (needs ctxtrim >= 0.2.0, so bump the pin too) or
+        # widen the scope by uncommenting:
+        #   args: ["--fail-on", "medium"]
+        #   files: '\.(log|txt|json)$'

@@ -174,7 +174,8 @@ class TestCLIUX3(unittest.TestCase):
             p = run_cli(["shrink", src, "-o", out], cwd=d)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertTrue(os.path.isfile(out))
-            raw = open(out, "rb").read()
+            with open(out, "rb") as fh:
+                raw = fh.read()
             self.assertNotIn(b"\r\n", raw)   # LF input stays LF on Windows
             self.assertIn(b"[ctxtrim prefix", raw)
             self.assertIn("wrote ->", p.stderr)
@@ -250,15 +251,16 @@ class TestDirMode(unittest.TestCase):
     def test_report_only_by_default(self):
         with tempfile.TemporaryDirectory() as d:
             self._mk_tree(d)
-            before = open(os.path.join(d, "a.log"), encoding="utf-8").read()
+            with open(os.path.join(d, "a.log"), encoding="utf-8") as fh:
+                before = fh.read()
             p = run_cli(["shrink", d, "--ext", "log,json"], cwd=d)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("a.log", p.stdout)
             self.assertIn("b.json", p.stdout)
             self.assertNotIn("skip.me", p.stdout)
             self.assertIn("report only", p.stderr)
-            self.assertEqual(open(os.path.join(d, "a.log"),
-                                  encoding="utf-8").read(), before)
+            with open(os.path.join(d, "a.log"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before)
 
     def test_ext_filter_and_hidden_skip(self):
         with tempfile.TemporaryDirectory() as d:
@@ -277,7 +279,8 @@ class TestDirMode(unittest.TestCase):
             p = run_cli(["shrink", d, "--ext", "log", "--in-place",
                          "--quiet"], cwd=d)
             self.assertEqual(p.returncode, 0, p.stderr)
-            raw = open(os.path.join(d, "a.log"), "rb").read()
+            with open(os.path.join(d, "a.log"), "rb") as fh:
+                raw = fh.read()
             self.assertIn(b"[ctxtrim repeat", raw)
             self.assertNotIn(b"\r\n", raw)  # LF stays LF on Windows
 

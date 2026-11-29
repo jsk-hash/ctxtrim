@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Pattern, Tuple
+from typing import Any, Dict, List, Pattern, Sequence, Tuple
 
 SEVERITIES = ("low", "medium", "high")
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
@@ -26,6 +26,9 @@ _SUPPRESS_RE = re.compile(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?")
 
 @dataclass
 class Finding:
+    """One audit rule hit: the rule id, its severity, how many lines
+    matched, up to five 1-based line numbers, and the human hint."""
+
     rule: str
     severity: str
     count: int
@@ -33,6 +36,7 @@ class Finding:
     hint: str
 
     def as_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serializable view of this finding."""
         return {"rule": self.rule, "severity": self.severity, "count": self.count,
                 "lines": self.lines, "hint": self.hint}
 
@@ -146,6 +150,35 @@ def audit_detailed(text: str, min_severity: str = "low"
     return findings, suppressed
 
 
+def rules_table() -> List[Dict[str, Any]]:
+    """Every audit rule as {id, severity, hint}, in _RULES canonical order —
+    the shared data source for `ctxtrim rules` and the SARIF rules array."""
+    return [{"id": rule[0], "severity": rule[1], "hint": rule[3]}
+            for rule in _RULES]
+
+
+def rule_patterns() -> List[Tuple[str, str]]:
+    """(rule id, regex source) pairs in canonical order — used by
+    `audit --explain` to show the exact pattern behind a finding."""
+    return [(rule[0], rule[2].pattern) for rule in _RULES]
+
+
+def all_hit_lines(text: str, rule_id: str) -> List[int]:
+    """Every 1-based line number where *rule_id* matches — unlike
+    Finding.lines (capped at 5), this rescans the full text and honors
+    ctxtrim:ignore suppression exactly like audit_detailed()."""
+    pattern = next((r[2] for r in _RULES if r[0] == rule_id), None)
+    if pattern is None:
+        raise ValueError("unknown rule: {}".format(rule_id))
+    raw_lines = text.split("\n")
+    suppressions = [None if m is None else (m.group(1) or "")
+                    for m in (re.search(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?", ln)
+                              for ln in raw_lines)]
+    return [i for i, ln in enumerate(raw_lines, 1)
+            if pattern.search(ln)
+            and not _rule_is_suppressed(rule_id, suppressions[i - 1])]
+
+
 def audit(text: str, min_severity: str = "low") -> List[Finding]:
     """Scan *text* and return findings sorted by severity (worst first).
 
@@ -195,6 +228,12 @@ def _redact_marker(value: str) -> str:
         value.encode("utf-8", "replace")).hexdigest()[:12])
 
 
+# key families: api_key / api-key / apikey are the same key
+def _key_family(key: str) -> str:
+    k = key.strip().lower().replace("-", "_")
+    return "api_key" if k == "apikey" else k
+
+
 def redact(text: str) -> Tuple[str, int]:
     """Replace credential-shaped literals with a digest marker.
 
@@ -202,16 +241,37 @@ def redact(text: str) -> Tuple[str, int]:
     so a later re-scan or journal comparison can still tell secrets apart
     without ever carrying them. Deterministic; (redacted_text, count).
     """
+    out, count, _allowed, _unmatched = redact_detailed(text)
+    return out, count
+
+
+def redact_detailed(text: str,
+                    allow: Sequence[str] = ()
+                    ) -> Tuple[str, int, int, List[str]]:
+    """redact() with an explicit allow-list for `redact --allow`.
+
+    Only the ``key: value`` / ``key = value`` shapes can be allow-listed,
+    and only when the key matches an entry in *allow* (case- and
+    separator-insensitive: api_key / api-key / apikey are one family).
+    Well-known token shapes (sk-…/ghp_…/AKIA…/xox…) are NEVER allowable.
+    Returns (text, redacted_count, allowed_count, unmatched_allow_keys) —
+    unmatched = allow entries that never matched a single occurrence.
+    """
+    allow_families = {_key_family(k) for k in allow}
+    matched_families: set = set()
     count = 0
+    allowed = 0
 
     def repl_value(m: "re.Match[str]") -> str:  # type: ignore[name-defined]
-        nonlocal count
-        count += 1
+        nonlocal count, allowed
         quoted = m.group(3)
-        if quoted[:1] in "\"'":
-            inner = quoted[1:-1]
-        else:
-            inner = quoted
+        inner = quoted[1:-1] if quoted[:1] in "\"'" else quoted
+        family = _key_family(m.group(1))
+        if family in allow_families:
+            allowed += 1
+            matched_families.add(family)
+            return m.group(0)
+        count += 1
         return m.group(1) + m.group(2) + _redact_marker(inner)
 
     def repl_shape(m: "re.Match[str]") -> str:  # type: ignore[name-defined]
@@ -221,4 +281,6 @@ def redact(text: str) -> Tuple[str, int]:
 
     out = _REDACT_RULES[0][0].sub(repl_value, text)
     out = _REDACT_RULES[1][0].sub(repl_shape, out)
-    return out, count
+    unmatched = sorted(k for k in allow
+                       if _key_family(k) not in matched_families)
+    return out, count, allowed, unmatched

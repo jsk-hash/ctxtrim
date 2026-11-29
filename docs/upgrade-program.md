@@ -47,7 +47,11 @@
 - 不得破坏确定性承诺与 [test_invariants.py](../tests/test_invariants.py) 的不变量；
 - 不得删除或弱化安全自检测试；破坏性变更必须写进 CHANGELOG 的 Breaking 小节。
 
-## 四、储备池（60 条；⛔ = 需用户批准后才可执行）
+## 四、储备池（64 条；⛔ = 需用户批准后才可执行）
+
+> 已入批，勿重复挑取：Batch 4 = 10、11、14（并入 40）、23、24、25、27、28、29、30、35、
+> 40、41、45、47、51、52、56、58、60。其中 10 落地为 `--encoding CODEC`，14 并入
+> `why --all`，45 落地为 `--skip`。H 组是 Batch 4 复核中发现的既有缺陷，下批优先。
 
 ### A. 压缩策略/创意
 1. 溯源模式 `shrink --annotate`：标记行携带原文字节偏移，可反查
@@ -122,6 +126,16 @@
 58. pre-commit 官方配置示例（对日志类文件 audit）
 59. 仓库门面：social preview 图 + shields 徽章体系
 60. docs/cookbook/ 十个真实场景 step-by-step
+
+### H. Batch 4 复核中发现的既有缺陷（下批优先）
+61. journal 末尾截断检测：删掉末尾若干条记录后 `verify` 仍通过，这是哈希链的固有边界。
+    需要固定链头，例如 `verify --expect-head SEQ/HASH`，或把封存记录存到别处
+62. stdout 逐字节精确：Windows 文本模式把 `\n` 写成 `\r\n`，CRLF 输入变成 `\r\r\n`，
+    `print` 还会多出一个空行；`--wrap` 的 sha256 因此无法对 Windows 管道输出核对。
+    改动输出路径，需跨平台 CI 验证
+63. CRLF 输入的节省率：`original_chars` 按 LF 归一后计，`final_chars` 按补回 CRLF 后计，
+    未改动的文件会报负节省。需统一口径
+64. `split --names` 多于 `--need` 时静默丢弃多余的名字，应退出 3 并说明
 
 ## 五、暂停条件（满足即暂停派工，写入 upgrade-log）
 

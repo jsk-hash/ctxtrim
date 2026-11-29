@@ -1,0 +1,50 @@
+name: ctxtrim-check
+description: >-
+  Gate a CI job on ctxtrim: audit files for prompt-injection patterns, or fail
+  when they contain credential-shaped literals. Deterministic heuristics —
+  attention, not a guarantee. Stdlib-only tool; nothing is modified.
+author: The ctxtrim Authors
+
+inputs:
+  mode:
+    description: >-
+      audit: run `ctxtrim audit` on each matched file and fail when a finding
+      is at/above fail-on. redact: fail when a matched file contains a
+      credential-shaped literal (counted with `ctxtrim redact --json`; the
+      content is never echoed).
+    required: false
+    default: audit
+  path:
+    description: >-
+      File or glob to check, relative to the repository root, e.g.
+      `examples/build_log.txt` or `logs/**/*.log`. Scope it: `**` walks
+      everything beneath it. A pattern that matches no file fails the step
+      rather than passing silently.
+    required: true
+  fail-on:
+    description: >-
+      audit mode only: lowest severity that fails the step (low, medium or
+      high). Values other than high need ctxtrim >= 0.2.0.
+    required: false
+    default: high
+  version:
+    description: >-
+      Exact ctxtrim release to install from PyPI, as X.Y.Z. Pinned, not
+      floating — bump it when a new release is published.
+    required: false
+    default: "0.1.0"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: ctxtrim-check
+      run: python "${{ github.action_path }}/run_check.py"
+      env:
+        CTXTRIM_CHECK_MODE: ${{ inputs.mode }}
+        CTXTRIM_CHECK_PATH: ${{ inputs.path }}
+        CTXTRIM_CHECK_FAIL_ON: ${{ inputs.fail-on }}
+        CTXTRIM_CHECK_VERSION: ${{ inputs.version }}

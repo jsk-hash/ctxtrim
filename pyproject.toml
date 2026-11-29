@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxtrim"
-version = "0.4.0"
+version = "0.5.0"
 description = "Zero-dependency, deterministic context middleware for coding agents: shrink tool outputs before they hit the context, audit them for prompt injection, and prove it with a tamper-evident log."
 readme = "README.md"
 requires-python = ">=3.9"

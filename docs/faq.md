@@ -9,18 +9,22 @@
 
 **Q: `audit` 说没问题，就真的安全吗？**
 不。audit 是确定性正则启发式，用来"引起注意"，不是安全保证。
-高危 finding 应当作人工复查信号（`--fail-on` 可让 CI 强制拦截）。
+高危 finding 应当作人工复查信号（`--fail-on` 可让 CI 强制拦截）。想看某条
+发现具体命中了哪些行、规则是什么：`ctxtrim audit FILE --explain N`；全部规则
+一眼看全：`ctxtrim rules`。
 
 **Q: redact 之后密钥去哪了？**
 被替换成 `[ctxtrim redacted sha256=<12 hex>]`。摘要让你能区分"删掉的是哪个
-密钥"、识别重复出现，但反推不出原值。
+密钥"、识别重复出现，但反推不出原值。`redact --allow KEY` 可以按 key 放行
+`key: value` 形状（`api_key`/`api-key`/`apikey` 算同一个 key）；`sk-`、`ghp_`、
+`AKIA` 这类 token 形状永远不能放行，没匹配上任何内容的 key 会被警告。
 
 ## 行为与正确性
 
 **Q: 输出是可复现的吗？**
-是。"同输入必同输出"是硬性承诺：测试套件包含字节级确定性检查 +
-[黄金输出基线测试](../tests/test_golden_compat.py)——任何人改动既有调用
-的行为，CI 直接红。压缩结果里每一条省略都带 `[ctxtrim …]` 标记（SHA-256 +
+是。"同输入必同输出"是硬性承诺：测试套件包含字节级确定性检查和不变量测试
+（[test_invariants.py](../tests/test_invariants.py)——确定性、JSON 有效性、
+无崩溃）。压缩结果里每一条省略都带 `[ctxtrim …]` 标记（SHA-256 +
 精确计数），没有静默丢内容。
 
 **Q: 压缩 JSON 会把 JSON 弄坏吗？**
@@ -62,13 +66,51 @@ JSON 解析、前缀/堆栈/测试折叠、预算截断需要全文——那些�
 **Q: 最低 Python 版本？**
 3.9–3.14，任意 OS，零依赖。安装即用：`pip install ctxtrim`。
 
+**Q: 输出为什么没变短？到底哪一步省了多少？**
+`ctxtrim why FILE` 逐策略重放真实管线，数字与 `shrink --json` 的 `steps`
+完全一致；`--all` 则让每个策略各自独立判定原文（输出里会标明这不是管线数字）。
+想看具体改了什么用 `shrink --diff`；只想知道"是什么、多大、错在哪"用
+`--digest-only`。
+
+**Q: `-o` 已经写了文件，为什么 stdout 还打印了一遍？**
+设计如此：`-o` 和 `--in-place` 在写文件之外仍输出结果，`ctxtrim init`
+生成的 hook 片段因此带着 `>/dev/null`。只想要文件就加 `--quiet >/dev/null`，
+或者用 `--stats-only -o FILE`（stdout 只留一行摘要）。另外请用 `-o` 而不是
+`>` 重定向：stdout 是文本流，Windows 上换行会被写成 CRLF，CRLF 输入甚至会
+变成 `\r\r\n`；`-o` 写出的字节与压缩结果完全一致。
+
+**Q: 日志不是 UTF-8（比如 GBK）怎么办？**
+默认按 UTF-8 读，解不出的字节会变成替换字符（不会崩溃，但中文会变乱码）。
+显式加 `--encoding gbk`（或对应编码），`shrink`、`audit`、`redact`、`why`
+都支持，文件和 stdin 都生效。只接受文本编码，`base64` 这类字节变换会退出 3。
+用 `-o`/`--in-place` 写回的文件一律是 UTF-8，stderr 会说明。
+
+**Q: `--json` 报告的形状稳定吗？能校验吗？**
+能。`shrink`（单文件和目录批处理）与 `audit` 的报告各有 JSON Schema：
+`docs/schema/shrink-report.schema.json`、`docs/schema/audit-report.schema.json`；
+`python tools/schema_check.py <schema> <report>` 纯标准库校验，不合规矩退出 1。
+`--json --compact` 输出单行，数据相同。
+
+**Q: audit 的结果能进 GitHub code scanning 吗？**
+`ctxtrim audit FILE --sarif > audit.sarif` 输出 SARIF 2.1.0（规则 id 为
+`ctxtrim/<rule>`，每个命中行一个 location，退出码不变），用
+`github/codeql-action/upload-sarif` 上传。注意有发现时 `audit` 退出 2，
+别用 `&&` 串上传步骤。
+
+**Q: `--wrap` 能防止提示注入吗？**
+不能。它只是在输出首尾加 `[ctxtrim untrusted begin/end …]` 标记（带正文哈希
+前缀和行数），提醒模型这段是不可信的；正文里仍可能藏着伪造的 end 标记。
+审计同样是启发式，不是保证。
+
 ## 工程
 
 **Q: 怎么证明"没后门"？**
-整个 `src/` 约 1500 行可一次读完；CI 里有源码自检测试，禁止网络、进程派生、
+整个 `src/` 约 3700 行可一次读完；CI 里有源码自检测试，禁止网络、进程派生、
 动态执行原语出现；`pyproject.toml` 使用原版 setuptools，无构建期代码。
 
 **Q: journal 能防止别人改日志吗？**
-能发现、不能阻止：SHA-256 哈希链让任何编辑/删除在 `verify` 时精确暴露，
-但拥有写权限的人可以追加新的合法记录。更强保证请把 journal 镜像到你控制的
-append-only 存储。
+能发现、不能阻止：SHA-256 哈希链让 `verify` 精确指出第一条被编辑、被打乱
+顺序、或前一条被删掉的记录（退出 2）。两条如实的边界：拥有写权限的人可以
+追加新的合法记录；只保留前面记录、截掉末尾的 journal 仍然验证通过——要发现
+这种截断，请把最新的 `seq` 和 `hash` 记在别处（CI 变量、签名 tag 或另一份
+镜像）。

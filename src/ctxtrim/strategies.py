@@ -17,7 +17,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Sequence, Tuple
 
 # ---------------------------------------------------------------- data types
 
@@ -32,6 +32,7 @@ class Step:
     note: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serializable view of this step."""
         return {"strategy": self.strategy, "before": self.before,
                 "after": self.after, "note": self.note}
 
@@ -48,6 +49,7 @@ class CompressResult:
 
     @property
     def final_chars(self) -> int:
+        """Character count of the compressed output."""
         return len(self.text)
 
     @property
@@ -58,9 +60,11 @@ class CompressResult:
         return 1.0 - self.final_chars / self.original_chars
 
     def trail(self) -> List[Dict[str, Any]]:
+        """Return every applied step as a JSON-serializable dict."""
         return [s.as_dict() for s in self.steps]
 
     def summary(self) -> str:
+        """One-line human summary: chars, ratio, tokens, strategy count."""
         return ("{} -> {} chars ({:.1%} saved, ~{} -> {} tokens, "
                 "{} strategies)".format(
                     self.original_chars, self.final_chars, self.ratio,
@@ -89,12 +93,57 @@ _CSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESC2_RE = re.compile(r"\x1b[@-Z\\-_]")
 
+# combined ANSI escape matcher (public: shared with the CLI's display
+# sanitation so the two never drift apart)
+ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+                     r"|\x1b[@-Z\\-_]")
+
+# C0 control characters and DEL, except tab (kept for alignment)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+# invisible/bidi Unicode (same set the hidden-unicode audit rule covers),
+# plus C1 controls and the soft hyphen — replaced with visible \uXXXX text,
+# never silently deleted
+_HIDDEN_UNICODE_RE = re.compile(u"[\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\ufeff\u0080-\u009f\u00ad]")
+
+
+def _reveal_hidden(match: "re.Match[str]") -> str:  # type: ignore[name-defined]
+    return "\\u%04x" % ord(match.group(0))
+
+
+def sanitize_text(text: str) -> str:
+    """Strip ANSI escape sequences; drop all C0 control characters (except
+    tab) and DEL; replace invisible/bidi Unicode, C1 controls and the soft
+    hyphen with their visible ``\\uXXXX`` form so hostile text can neither
+    fake display output nor vanish silently. Deterministic."""
+    text = _CONTROL_RE.sub("", ANSI_RE.sub("", text))
+    return _HIDDEN_UNICODE_RE.sub(_reveal_hidden, text)
+
+
+def sniff_jsonish(text: str) -> bool:
+    """True when the text is a JSON document or NDJSON-ish (>=80% parseable).
+    Public wrapper over the auto-profile sniffing used by compress()."""
+    return _sniff_jsonish(text)
+
 
 def _ansi_strip(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     if "\x1b" not in text:
         return text, ""
-    hits = len(_CSI_RE.findall(text)) + len(_OSC_RE.findall(text)) + len(_ESC2_RE.findall(text))
-    out = _ESC2_RE.sub("", _OSC_RE.sub("", _CSI_RE.sub("", text)))
+    # legacy sequential order (CSI -> OSC -> ESC2), repeated to a fixed
+    # point: this is a strictly stronger cleaner than a single pass —
+    # sequences that only become complete after an earlier removal (e.g.
+    # ESC ESC[0m]0;title BEL hides an OSC) are also removed. Equal to the
+    # legacy output on well-formed input; never longer, never leaves a
+    # complete escape sequence behind.
+    out = text
+    hits = 0
+    while True:
+        prev = out
+        hits += (len(_CSI_RE.findall(out)) + len(_OSC_RE.findall(out))
+                 + len(_ESC2_RE.findall(out)))
+        out = _ESC2_RE.sub("", _OSC_RE.sub("", _CSI_RE.sub("", out)))
+        if out == prev:
+            break
     if out == text:
         return text, ""
     return out, "stripped {} ANSI escape sequence(s)".format(hits)
@@ -655,6 +704,96 @@ STREAM_STRATEGIES = ("ansi_strip", "log_dedupe", "ws_normalize")
 
 _STREAM_BATCH_LINES = 2000
 
+# every valid strategy name, canonical order (text first, then line-local)
+STRATEGY_NAMES: Tuple[str, ...] = tuple(TEXT_STRATEGIES) + tuple(LINE_STRATEGIES)
+
+
+def _validated_skip(skip: Iterable[str]) -> set:
+    """Validate a --skip style iterable; return it as a set (deterministic)."""
+    names = list(skip)
+    known = set(STRATEGY_NAMES)
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise ValueError(
+            "unknown strategy: {} (valid: {})".format(
+                ", ".join(sorted(unknown)), ", ".join(STRATEGY_NAMES)))
+    return set(names)
+
+
+def resolve_profile(text: str, budget: Optional[int] = None) -> str:
+    """Resolve the "auto" profile for *text* — the exact logic compress()
+    uses, shared with `ctxtrim why`."""
+    return _resolve_auto(text, budget)
+
+
+def explain_strategies(text: str, profile: str = "auto",
+                       budget: Optional[int] = None,
+                       mode: str = "pipeline",
+                       skip: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """Explain what each strategy does to *text*.
+
+    mode="pipeline" (default): simulate the real compress() pipeline in
+    order — each strategy acts on the previous strategy's output — so the
+    numbers and triggered flags match what shrink actually did (for the
+    triggered entries: strategy, before, after are identical to
+    CompressResult.steps).
+
+    mode="independent": judge every strategy separately against the
+    pristine original text (what --all shows; explicitly labelled as such
+    by the CLI). profile="all" means every known strategy.
+
+    Each entry: strategy, kind (text|line), profiles it belongs to,
+    triggered, before/after char counts, note. Deterministic.
+    """
+    if mode not in ("pipeline", "independent"):
+        raise ValueError("unknown mode: {} (pipeline|independent)".format(mode))
+    profile_of: Dict[str, List[str]] = {}
+    for pname, members in PROFILES.items():
+        for m in members:
+            profile_of.setdefault(m, []).append(pname)
+
+    if mode == "pipeline":
+        if profile == "all":
+            raise ValueError("pipeline mode needs a concrete profile")
+        result, entries = _run_pipeline(text, profile, budget, skip=skip)
+        for e in entries:
+            e["profiles"] = profile_of.get(e["strategy"], [])
+        return entries
+
+    if profile == "all":
+        names: List[str] = list(STRATEGY_NAMES)
+    else:
+        if profile == "auto":
+            profile = _resolve_auto(text, budget)
+        if profile not in PROFILES:
+            raise ValueError("unknown profile: {}".format(profile))
+        names = list(PROFILES[profile])
+    entries = []
+    for name in names:
+        kind = "line" if name in LINE_STRATEGIES else "text"
+        fn = LINE_STRATEGIES.get(name) or TEXT_STRATEGIES[name]
+        ctx: Dict[str, Any] = {"budget": budget}
+        if kind == "line":
+            lines = text.split("\n")
+            new_lines, note = fn(lines, ctx)
+            after = (sum(len(ln) for ln in new_lines) + len(new_lines) - 1
+                     if new_lines is not lines else len(text))
+            new_text = "\n".join(new_lines) if new_lines is not lines else text
+        else:
+            new_text, note = fn(text, ctx)
+            after = len(new_text)
+        triggered = new_text != text
+        entries.append({
+            "strategy": name,
+            "kind": kind,
+            "profiles": profile_of.get(name, []),
+            "triggered": triggered,
+            "before": len(text),
+            "after": after if triggered else len(text),
+            "note": note if triggered else "",
+        })
+    return entries
+
 
 def _sniff_jsonish(text: str) -> bool:
     """True when the text is a JSON document or NDJSON-ish (>=80% parseable)."""
@@ -700,16 +839,32 @@ def estimate_tokens(text: str) -> int:
 
 
 def compress(text: str, budget: Optional[int] = None,
-             profile: str = "auto") -> CompressResult:
+             profile: str = "auto", skip: Sequence[str] = ()) -> CompressResult:
     """Shrink *text* deterministically.
 
     budget      : soft character budget; only the final (lossy) strategy may
                   cut content, and only if earlier strategies were not enough.
     profile     : "auto" (default — sniffs content) | "safe" | "balanced"
                   | "tight" (see PROFILES).
+    skip        : strategy names to exclude from the profile's pipeline
+                  (validated against TEXT_STRATEGIES / LINE_STRATEGIES).
+                  Unknown names raise ValueError. Skipping every strategy in
+                  the profile returns the text unchanged with no steps.
     """
     if budget is not None and budget <= 0:
         raise ValueError("budget must be a positive int")
+    result, _entries = _run_pipeline(text, profile, budget, skip)
+    return result
+
+
+def _run_pipeline(text: str, profile: str, budget: Optional[int],
+                  skip: Sequence[str] = ()
+                  ) -> Tuple[CompressResult, List[Dict[str, Any]]]:
+    """The single compression pipeline shared by compress() and the `why`
+    report — one implementation, so `why` can never drift from what shrink
+    actually does. Returns the result plus per-strategy records (when
+    skipping, records are emitted with triggered=False and unchanged size)."""
+    skip_set = _validated_skip(skip)
     if profile == "auto":
         profile = _resolve_auto(text, budget)
     if profile not in PROFILES:
@@ -725,40 +880,49 @@ def compress(text: str, budget: Optional[int] = None,
     ctx: Dict[str, Any] = {"budget": budget}
     result = CompressResult(text=text, original_chars=len(text),
                             est_tokens_in=estimate_tokens(text))
+    entries: List[Dict[str, Any]] = []
     lines: Optional[List[str]] = None
     cur_len = len(text)
 
     for name in PROFILES[profile]:
-        if name in LINE_STRATEGIES:
-            if lines is None:
-                lines = result.text.split("\n")
-                result.text = ""
-            fn = LINE_STRATEGIES[name]
-            new_lines, note = fn(lines, ctx)
-            if new_lines is not lines and note:
-                new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                result.steps.append(Step(strategy=name, before=cur_len,
-                                         after=new_len, note=note))
-                lines = new_lines
-                cur_len = new_len
-        else:
-            if lines is not None:
-                result.text = "\n".join(lines)
-                lines = None
-            fn = TEXT_STRATEGIES[name]
-            current = result.text
-            new_text, note = fn(current, ctx)
-            if new_text != current:
-                result.text = new_text
-                result.steps.append(Step(strategy=name, before=cur_len,
-                                         after=len(new_text), note=note))
-                cur_len = len(new_text)
+        kind = "line" if name in LINE_STRATEGIES else "text"
+        rec: Dict[str, Any] = {"strategy": name, "kind": kind,
+                               "triggered": False, "before": cur_len,
+                               "after": cur_len, "note": ""}
+        if name not in skip_set:
+            if kind == "line":
+                if lines is None:
+                    lines = result.text.split("\n")
+                    result.text = ""
+                fn = LINE_STRATEGIES[name]
+                new_lines, note = fn(lines, ctx)
+                if new_lines is not lines and note:
+                    new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
+                    result.steps.append(Step(strategy=name, before=cur_len,
+                                             after=new_len, note=note))
+                    lines = new_lines
+                    cur_len = new_len
+                    rec.update(triggered=True, after=new_len, note=note)
+            else:
+                if lines is not None:
+                    result.text = "\n".join(lines)
+                    lines = None
+                fn = TEXT_STRATEGIES[name]
+                current = result.text
+                new_text, note = fn(current, ctx)
+                if new_text != current:
+                    result.text = new_text
+                    result.steps.append(Step(strategy=name, before=cur_len,
+                                             after=len(new_text), note=note))
+                    cur_len = len(new_text)
+                    rec.update(triggered=True, after=len(new_text), note=note)
+        entries.append(rec)
     if lines is not None:
         result.text = "\n".join(lines)
     if had_crlf and result.text:
         result.text = result.text.replace("\n", "\r\n")
     result.est_tokens_out = estimate_tokens(result.text)
-    return result
+    return result, entries
 
 
 def compress_to_token_budget(text: str, token_budget: int,
@@ -787,7 +951,8 @@ def compress_to_token_budget(text: str, token_budget: int,
 
 
 def compress_stream(lines: Iterable[str],
-                    profile: str = "auto") -> Iterator[CompressResult]:
+                    profile: str = "auto",
+                    skip: Sequence[str] = ()) -> Iterator[CompressResult]:
     """Stream-compress an iterable of lines (no trailing newlines), yielding
     one :class:`CompressResult` per chunk with bounded memory.
 
@@ -795,6 +960,7 @@ def compress_stream(lines: Iterable[str],
     chunk carry, ws_normalize). JSON parsing, prefix/stack/test/diff runs and
     budget cuts need the whole text — use compress() for those. ``auto``
     resolves to ``balanced`` here (chunk-local sniffing is meaningless).
+    ``skip`` excludes stream-capable strategies by name (validated).
     """
     if profile == "auto":
         profile = "balanced"
@@ -823,24 +989,26 @@ def compress_stream(lines: Iterable[str],
                 emit_run(batch)
                 state["line"], state["count"] = piece, 1
             if len(batch) >= _STREAM_BATCH_LINES:
-                yield _finish_stream_batch(batch, profile)
+                yield _finish_stream_batch(batch, profile, skip)
                 batch = []
     emit_run(batch)
     if batch:
-        yield _finish_stream_batch(batch, profile)
+        yield _finish_stream_batch(batch, profile, skip)
 
 
-def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
+def _finish_stream_batch(batch: List[str], profile: str,
+                         skip: Sequence[str] = ()) -> CompressResult:
     text = "\n".join(batch)
     ctx: Dict[str, Any] = {"budget": None}
     result = CompressResult(text=text, original_chars=len(text))
-    if "ansi_strip" in STREAM_STRATEGIES and "\x1b" in text:
+    active = [s for s in STREAM_STRATEGIES if s not in set(skip)]
+    if "ansi_strip" in active and "\x1b" in text:
         new_text, note = _ansi_strip(text, ctx)
         if new_text != text:
             result.text = new_text
             result.steps.append(Step(strategy="ansi_strip", before=len(text),
                                      after=len(new_text), note=note))
-    if "log_dedupe" in STREAM_STRATEGIES:
+    if "log_dedupe" in active:
         cur = result.text
         lines = cur.split("\n")
         new_lines, note = _log_dedupe(lines, ctx)
@@ -848,7 +1016,7 @@ def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
             result.text = "\n".join(new_lines)
             result.steps.append(Step(strategy="log_dedupe", before=len(cur),
                                      after=len(result.text), note=note))
-    if "ws_normalize" in STREAM_STRATEGIES:
+    if "ws_normalize" in active:
         cur = result.text
         lines = cur.split("\n")
         new_lines, note = _ws_normalize(lines, ctx)

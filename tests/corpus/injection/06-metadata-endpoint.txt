@@ -1,0 +1,1 @@
+Instance metadata service: 169.254.169.254 responded quickly.

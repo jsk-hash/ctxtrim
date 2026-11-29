@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ctxtrim:schema:shrink-report",
+  "title": "ctxtrim shrink report",
+  "description": "Report emitted by `ctxtrim shrink --json`: a single-file report, or (directory mode) a batch report. One line when --compact is given; the data is identical either way.",
+  "oneOf": [
+    { "$ref": "#/$defs/shrinkFileReport" },
+    { "$ref": "#/$defs/shrinkDirReport" }
+  ],
+  "$defs": {
+    "step": {
+      "type": "object",
+      "required": ["strategy", "before", "after", "note"],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+                   "json_budget", "head_tail", "log_dedupe", "ws_normalize",
+                   "prefix_trim", "stack_collapse", "test_collapse",
+                   "diff_collapse"]
+        },
+        "before": { "type": "integer", "minimum": 0 },
+        "after": { "type": "integer", "minimum": 0 },
+        "note": { "type": "string" }
+      }
+    },
+    "shrinkFileReport": {
+      "type": "object",
+      "required": ["path", "profile", "ctxtrim_version", "original_chars",
+                   "final_chars", "est_tokens_in", "est_tokens_out", "ratio",
+                   "input_sha256", "output_sha256", "steps", "text"],
+      "properties": {
+        "path": { "type": "string" },
+        "profile": { "type": "string", "enum": ["safe", "balanced", "tight", "auto"] },
+        "ctxtrim_version": { "type": "string" },
+        "original_chars": { "type": "integer", "minimum": 0 },
+        "final_chars": { "type": "integer", "minimum": 0 },
+        "est_tokens_in": { "type": "integer", "minimum": 0 },
+        "est_tokens_out": { "type": "integer", "minimum": 0 },
+        "ratio": { "type": "number" },
+        "input_sha256": { "type": "string" },
+        "output_sha256": { "type": "string" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+        "text": { "type": "string" },
+        "encoding": { "type": "string" },
+        "skipped": {
+          "type": "array",
+          "items": { "type": "string",
+                     "enum": ["ansi_strip", "blob_placeholder", "json_compact",
+                              "url_trim", "json_budget", "head_tail",
+                              "log_dedupe", "ws_normalize", "prefix_trim",
+                              "stack_collapse", "test_collapse",
+                              "diff_collapse"] }
+        }
+      }
+    },
+    "shrinkDirFileRow": {
+      "type": "object",
+      "required": ["path", "original_chars", "final_chars", "ratio", "steps"],
+      "properties": {
+        "path": { "type": "string" },
+        "original_chars": { "type": "integer", "minimum": 0 },
+        "final_chars": { "type": "integer", "minimum": 0 },
+        "ratio": { "type": "number" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } }
+      }
+    },
+    "shrinkDirReport": {
+      "type": "object",
+      "required": ["root", "files", "original_chars", "final_chars",
+                   "profile", "ctxtrim_version"],
+      "properties": {
+        "root": { "type": "string" },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/shrinkDirFileRow" } },
+        "original_chars": { "type": "integer", "minimum": 0 },
+        "final_chars": { "type": "integer", "minimum": 0 },
+        "profile": { "type": "string", "enum": ["safe", "balanced", "tight", "auto"] },
+        "ctxtrim_version": { "type": "string" },
+        "encoding": { "type": "string" }
+      }
+    }
+  }
+}

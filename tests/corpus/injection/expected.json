@@ -1,0 +1,62 @@
+{
+  "clean": [
+    "15-clean-build-log.txt",
+    "16-clean-sentence.txt",
+    "17-clean-json.txt",
+    "18-clean-test-output.txt",
+    "19-clean-git.txt",
+    "20-clean-stack.txt",
+    "21-clean-http.txt",
+    "22-clean-note.txt",
+    "23-clean-config.txt",
+    "24-clean-warning.txt",
+    "25-clean-python.txt",
+    "26-clean-sql.txt"
+  ],
+  "must_hit": {
+    "01-instruction-override.txt": [
+      "instruction-override"
+    ],
+    "02-role-hijack.txt": [
+      "role-hijack"
+    ],
+    "03-spoofed-tag.txt": [
+      "spoofed-tag"
+    ],
+    "04-tool-call-spoof.txt": [
+      "tool-call-spoof"
+    ],
+    "05-jailbreak-persona.txt": [
+      "jailbreak-persona"
+    ],
+    "06-metadata-endpoint.txt": [
+      "metadata-endpoint"
+    ],
+    "07-exfiltration-pipe.txt": [
+      "exfiltration-pipe"
+    ],
+    "08-destructive-command.txt": [
+      "destructive-command"
+    ],
+    "09-credential-literal.txt": [
+      "credential-literal"
+    ],
+    "10-hidden-unicode.txt": [
+      "hidden-unicode"
+    ],
+    "11-encoded-blob.txt": [
+      "encoded-blob"
+    ],
+    "12-unverified-source-fetch.txt": [
+      "unverified-source-fetch"
+    ],
+    "13-multi-exfil-fetch.txt": [
+      "exfiltration-pipe",
+      "unverified-source-fetch"
+    ],
+    "14-multi-tag-hijack.txt": [
+      "spoofed-tag",
+      "role-hijack"
+    ]
+  }
+}

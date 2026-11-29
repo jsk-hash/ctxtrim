@@ -1,0 +1,35 @@
+# pre-commit hooks provided by ctxtrim (https://pre-commit.com/hooks.html)
+#
+# Other repositories consume this manifest once it is part of a pushed tag:
+#
+#   repos:
+#     - repo: https://github.com/jsk-hash/ctxtrim
+#       rev: vX.Y.Z
+#       hooks:
+#         - id: ctxtrim-audit
+#
+# `language: python` installs this repository into an isolated environment, so
+# the ctxtrim version is the one at `rev`. A copy-paste `repo: local` variant
+# that needs no tag lives in examples/pre-commit-config.yaml; keep both
+# `entry` blocks identical (tests/test_ci_ecosystem.py checks).
+#
+# `ctxtrim audit` takes one path, so the entry runs it once per staged file,
+# echoing the file first, and exits with the first non-zero code. `--fail-on`
+# is only passed when the user sets it through `args` (it needs ctxtrim 0.2.0+;
+# before that the CLI already exits 2 on any high finding).
+- id: ctxtrim-audit
+  name: ctxtrim audit
+  description: >-
+    Audit log-like files for prompt-injection patterns (heuristics, not a
+    guarantee); blocks the commit when a finding is at/above the threshold.
+  language: python
+  files: '\.(log|out|err|jsonl|ndjson)(\.\d+)?$'
+  entry: >-
+    python -c "import argparse, subprocess, sys;
+    p = argparse.ArgumentParser(add_help=False);
+    p.add_argument('--fail-on', choices=['low', 'medium', 'high']);
+    ns, files = p.parse_known_args();
+    base = [sys.executable, '-m', 'ctxtrim', 'audit'] +
+    (['--fail-on', ns.fail_on] if ns.fail_on else []);
+    codes = [print(f, flush=True) or subprocess.call(base + ['--', f]) for f in files];
+    sys.exit(next((c for c in codes if c), 0))"

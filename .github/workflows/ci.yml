@@ -32,3 +32,18 @@ jobs:
       # deterministic gate: compression-effectiveness floors (never timing)
       - name: Benchmark effectiveness gate
         run: python tools/benchmark.py --check
+
+  # Self-test of the reusable action (action/ctxtrim-check) on every push. It is
+  # the only job that needs the network (PyPI), so it reports without blocking.
+  action-selftest:
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./action/ctxtrim-check
+        with:
+          path: examples/build_log.txt

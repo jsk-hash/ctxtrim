@@ -29,6 +29,8 @@ class Journal:
     """Append-only JSONL journal with a SHA-256 hash chain."""
 
     def __init__(self, path: str) -> None:
+        """Open (not create) a journal at *path*; the chain position is
+        recomputed lazily from the existing file on the first append."""
         self.path = path
         self._prev: Optional[str] = None
         self._seq = 0
@@ -52,6 +54,7 @@ class Journal:
     def append(self, kind: str, params: Optional[Dict[str, Any]] = None,
                input_sha256: str = "", output_sha256: str = "",
                extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Append one hash-chained journal entry and return it."""
         if self._prev is None:
             self._load_tail()
         assert self._prev is not None

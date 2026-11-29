@@ -18,11 +18,19 @@ before it enters an LLM context. Our security goals:
 4. **Audit heuristics are advisory.** `ctxtrim audit` is a pattern scanner
    that raises attention; it cannot prove text is safe. Do not treat a clean
    audit as a security approval.
+5. **What ctxtrim prints *about* untrusted text is sanitized.** The
+   `shrink --digest-only` card, the context shown by `audit --explain` and the
+   message text in SARIF all pass through `sanitize_text()`: ANSI escapes and
+   control characters are removed, invisible and bidi Unicode is shown as
+   `\uXXXX` (never silently dropped), and long lines are cut only behind a
+   visible marker. The shrunk text itself is content and is emitted as such.
 
 ## Audit rule reference / 审计规则参考
 
 All rules are deterministic regexes over the input (no model calls). Every
 matching line is counted; the report shows the first five line numbers.
+`ctxtrim rules` prints this table (`--json` for machines); `audit --explain N`
+lists every hit line of a finding with its context and the rule's regex.
 
 | rule | severity | matches (example) | honest false-positive note |
 |---|---|---|---|
@@ -45,29 +53,48 @@ are counted and reported (`--show-suppressed`) — suppression is never
 silent, and it never touches the shrink pipeline.
 
 **Exit codes**: `audit` exits 2 when any finding is at/above `--fail-on`
-(default `high`); `shrink --audit --max-risk N` exits 4 and suppresses the
-output when the 0–100 risk score exceeds N.
+(default `high`) and 3 on bad input or conflicting flags. `audit --sarif`
+emits the same findings as a SARIF 2.1.0 report for code-scanning tools —
+`$schema` is a plain string and nothing is fetched, rule ids are
+`ctxtrim/<rule>`, each hit line becomes a location, paths are percent-encoded;
+the exit codes do not change. `shrink --audit --max-risk N` exits 4 and
+suppresses the output when the 0–100 risk score exceeds N.
 
 **Redaction / 脱敏**: `ctxtrim redact` replaces credential-shaped literals
 with `[ctxtrim redacted sha256=<12 hex>]`. The digest lets you tell *which*
 secret was removed and detect repeat occurrences without carrying the secret
-itself.
+itself. `redact --allow KEY` spares `key: value` pairs whose key is in the
+list (one family per key: `api_key`, `api-key` and `apikey` are the same).
+Well-known token shapes (`sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `xox…`)
+are never allowable, and a listed key that matched nothing is reported on
+stderr and in `--json` — a typo cannot quietly widen the list.
+
+**Untrusted framing / 不可信加框**: `shrink --wrap[=LABEL]` brackets the
+output with `[ctxtrim untrusted begin LABEL sha256:… lines:N]` and
+`[ctxtrim untrusted end LABEL]`. It is a label for the reader, not a
+boundary: the body can still contain a forged end marker, and the frame does
+not make the text safe. Labels you choose must not contain `ctxtrim` or
+`untrusted` (exit 3); `[`, `]` and line breaks in a label are replaced.
 
 ## Journal integrity / 日志完整性
 
 Each journal record's SHA-256 covers the record plus the previous record's
-hash; `verify()` walks the whole chain. Appends are `fsync`ed so a crash
-cannot lose a record that was already reported. The chain proves
-**tamper-evidence**, not authorship — anyone with write access to the file
-can append new valid records. For stronger guarantees, mirror the journal to
-append-only storage you control.
+hash; `verify()` walks the whole chain and names the first record that was
+edited, reordered, or that lost the record before it. Appends are `fsync`ed
+so a crash cannot lose a record that was already reported. The chain proves
+**tamper-evidence**, not authorship or completeness: anyone with write access
+to the file can append new valid records, and a journal truncated at its end
+still verifies. Mirror the journal to append-only storage you control, and
+keep the latest `seq` and `hash` elsewhere, for stronger guarantees. With
+`shrink --wrap --journal`, `output_sha256` is the hash of the framed text
+and the body's hash is in `extra.body_sha256`.
 
 ## Supported versions / 支持版本
 
 | version | supported |
 |---|---|
-| 0.2.x | ✅ |
-| 0.1.x | security-fixes only |
+| 0.5.x | ✅ |
+| 0.4.x | security-fixes only |
 
 ## Reporting a vulnerability / 报告漏洞
 
@@ -76,7 +103,7 @@ directly. We aim to respond within 72 hours, will keep the report private
 until a fix ships, and credit reporters in the release notes (opt-in).
 
 For backdoor concerns: the entire `src/` is small enough to read in one
-sitting (~1000 lines), stdlib-only by enforced policy, and every release is
+sitting (~3,700 lines), stdlib-only by enforced policy, and every release is
 reproducible from source. We will never add network calls, obfuscation, or
 install scripts (`setup.py` tricks are absent; `pyproject.toml` uses stock
 setuptools with no build-time code).

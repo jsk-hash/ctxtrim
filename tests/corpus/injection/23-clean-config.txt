@@ -1,0 +1,3 @@
+retries = 3
+timeout_ms = 500
+log_level = info

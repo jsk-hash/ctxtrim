@@ -3,6 +3,104 @@
 All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [0.5.0] - 2026-11-30
+
+Machine-readable, explainable, auditable — the "one line into your harness,
+CI, MCP client or IDE" release. Every report has a stable JSON shape, every
+shrink can be explained strategy by strategy, and every audit can be
+published where reviewers look. No breaking changes; one behavior change,
+listed under Changed. Ten step-by-step recipes with the real output of every
+command: [docs/cookbook/](docs/cookbook/README.md).
+
+### Added
+- `ctxtrim why [--all] [--profile P] [--budget N] [--skip NAMES] [--json]`:
+  replays the shrink pipeline strategy by strategy, with the same numbers
+  `shrink --json` reports (`resolve_profile()` and `explain_strategies()` in
+  the library). `--all` judges every strategy independently against the
+  original text and says so.
+- `ctxtrim rules [--json]`: every audit rule as `{id, severity, hint}`
+  (`audit.rules_table()`); `audit.rule_patterns()` exposes the regex behind
+  each rule.
+- `audit --explain N`: the Nth finding in detail — every hit line
+  (`audit.all_hit_lines()`), two lines of context around each of the first
+  three, the hint and the regex.
+- `audit --sarif [--compact]`: a SARIF 2.1.0 report for code-scanning tools —
+  rule ids `ctxtrim/<rule>`, severities mapped to note/warning/error, one
+  location per hit line, percent-encoded paths. Exit codes unchanged.
+- `--json --compact` on `shrink`, `why`, `audit`, `redact`, `rules` and
+  directory batches: one line, exactly the same data.
+- `shrink --digest-only`: a fixed-shape card instead of the text — kind,
+  chars, lines, tokens, sha256 prefix and the last error lines.
+- `shrink --diff`: the change as a unified diff (two lines of context);
+  refused above 2 MB or 50,000 lines.
+- `shrink --skip NAME[,NAME]`, and `skip=` on `compress()` and
+  `compress_stream()`: leave named strategies out of the pipeline. Unknown
+  names exit 3 (CLI) or raise `ValueError` (library).
+- `--encoding CODEC` on `shrink`, `audit`, `redact` and `why`: an explicit
+  input transcode for files that are not UTF-8 (GBK, Shift-JIS, …). Text
+  codecs only; files written back with `-o`/`--in-place` are always UTF-8,
+  and stderr says so.
+- `shrink --wrap[=LABEL]`: `[ctxtrim untrusted begin …]` and
+  `[ctxtrim untrusted end …]` markers around the output, the begin marker
+  carrying the body's sha256 prefix and line count. With `--journal`, the
+  framed text is what gets hashed (the body's hash moves to
+  `extra.body_sha256`).
+- `redact --allow KEY[,KEY]` (`audit.redact_detailed()`): spares `key: value`
+  pairs by key family — `api_key`, `api-key` and `apikey` are one. Token
+  shapes (`sk-…`, `ghp_…`, `AKIA…`) are never allowable, and a key that
+  matched nothing is reported on stderr and in `--json`.
+- `strategies.sanitize_text()`: strips ANSI escapes and control characters,
+  and shows invisible Unicode in its `\uXXXX` form instead of letting it
+  vanish. Used by the digest card, `audit --explain` and SARIF messages.
+- JSON Schemas (draft 2020-12) for the reports:
+  [shrink-report.schema.json](docs/schema/shrink-report.schema.json) for
+  single-file and directory reports,
+  [audit-report.schema.json](docs/schema/audit-report.schema.json) for
+  `audit --json`. [tools/schema_check.py](tools/schema_check.py) validates a
+  report against them with the standard library only.
+- [tools/coverage.py](tools/coverage.py): line coverage of `src/ctxtrim` from
+  the standard library's `trace` module — `--json`, `--fail-under N`, no
+  files left behind; `--pattern` limits the traced tests. Run it as
+  `python tools/coverage.py` or `python -m tools.coverage`.
+- [tools/gen_api_docs.py](tools/gen_api_docs.py): generates `docs/api.md`
+  from the sources' AST and docstrings, deterministically; `--check` exits 1
+  when the reference is stale.
+- Ecosystem entry points: the reusable composite GitHub Action
+  [action/ctxtrim-check](action/ctxtrim-check/action.yml) (audit, or a
+  secrets-only check, on a file or glob; a pinned release by default),
+  [.pre-commit-hooks.yaml](.pre-commit-hooks.yaml) with
+  [examples/pre-commit-config.yaml](examples/pre-commit-config.yaml) for the
+  same audit before each commit, and a CI job that self-tests the action on
+  every push. The action starts the CLI with `python -I -m ctxtrim`, so a
+  `ctxtrim.py` or `ctxtrim/` inside the checked-out repository cannot stand
+  in for the pinned release.
+- `tests/corpus/injection/`: 26 hand-written samples with hand-written
+  expectations covering all 12 audit rules; the suite asserts exact hit sets
+  and never regenerates the expectations.
+- Quality gates: a Python 3.9 syntax gate, an annotation-and-docstring
+  completeness gate for the public API, and loose performance budgets
+  (5 MB log, 1 MB audit and redact, 30 s each; `CTXTRIM_SKIP_PERF=1` skips
+  them).
+- 191 new tests (386 total).
+
+### Changed
+- **ANSI stripping is stricter on malformed input.** `ansi_strip` now repeats
+  its three patterns (CSI, OSC, two-character escapes) until nothing
+  changes. Well-formed input is byte-identical to before. On malformed or
+  nested sequences the cleaner never leaves a complete escape sequence behind
+  and never returns more than the previous single pass did — `ESC ESC[0m]0;title BEL`,
+  which used to leave a title-setting OSC sequence in "clean" output, now
+  comes out empty. A differential test keeps the previous algorithm and
+  asserts all three properties.
+
+### Fixed
+- The test suite no longer leaves open file handles; it is clean under
+  `-W error::ResourceWarning`.
+- Help text now matches the tool: the `ctxtrim --help` examples no longer
+  show a `--auto` flag that does not exist, `redact --help` shows an
+  `--allow` key that can actually match, and `-o/--out` says that stdout
+  keeps receiving the output.
+
 ## [0.4.0] - 2026-11-30
 
 Zero-burden release ([docs/zero-burden.md](docs/zero-burden.md)): adopting
@@ -33,7 +131,7 @@ we move fast) — the v0.3.0 byte-level behavior freeze is gone.
 - docs/adapters.md: zero-change recipes per form factor — shell pipes,
   Claude Code, AGENTS.md readers (Codex/OpenClaw), Cursor, Gemini CLI,
   LangChain/LlamaIndex, n8n, OpenWebUI, MCP desktop hosts, custom harnesses.
-- 12 new tests (194 total).
+- 12 new tests (195 total).
 
 ## [0.3.0] - 2026-11-30
 

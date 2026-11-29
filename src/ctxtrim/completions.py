@@ -114,6 +114,7 @@ def _fish(prog: str) -> str:
 
 
 def generate(shell: str, prog: str = "ctxtrim") -> str:
+    """Return the completion script for `shell` (bash/zsh/fish)."""
     shells = {"bash": _bash, "zsh": _zsh, "fish": _fish}
     if shell not in shells:
         raise ValueError("unknown shell: {} (expected bash, zsh or fish)".format(shell))
@@ -124,6 +125,7 @@ SHELLS = ("bash", "zsh", "fish")
 
 
 def main(argv: List[str]) -> int:
+    """CLI entry for `ctxtrim completions`; returns a process exit code."""
     if not argv or argv[0] in ("-h", "--help"):
         print("usage: ctxtrim completions {bash|zsh|fish}")
         return 0

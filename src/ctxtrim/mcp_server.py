@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, IO, List, Optional
 
 from . import __version__
 from .audit import audit, redact, risk_score
@@ -231,7 +231,8 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return err(-32601, "method not found: {}".format(method))
 
 
-def serve(stdin=None, stdout=None) -> int:
+def serve(stdin: Optional[IO[str]] = None,
+          stdout: Optional[IO[str]] = None) -> int:
     """Serve MCP over newline-delimited JSON-RPC on stdio until EOF."""
     fin = stdin if stdin is not None else sys.stdin
     fout = stdout if stdout is not None else sys.stdout
