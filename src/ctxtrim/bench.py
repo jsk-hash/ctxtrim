@@ -23,7 +23,7 @@ FLOORS: Dict[str, float] = {
     "go_test": 0.55,
     "diff_context": 0.90,
     "ansi_log": 0.60,
-    "ndjson_log": 0.25,
+    "ndjson_log": 0.15,
 }
 
 

@@ -47,6 +47,11 @@ $ ctxtrim shrink build.log --profile balanced
 ---
 ctxtrim: 1759 -> 372 chars (78.9% saved, 1 strategies)
 
+# or let ctxtrim sniff the content and pick the profile
+$ some-cmd | ctxtrim shrink --auto --budget 2000
+$ ctxtrim shrink pytest.log --stats-only        # just the summary line
+$ ctxtrim shrink pytest.log --preview 20        # first 20 lines + digest
+
 # respect a hard budget (lossy cut only as a last resort)
 $ ctxtrim shrink huge.json --budget 2000 --profile tight
 
@@ -55,12 +60,17 @@ $ ctxtrim audit untrusted.txt
 ctxtrim audit: risk score 60/100
   [HIGH] instruction-override x1 lines=3 — Text asks the model to ignore its instructions...
 
+# redact credential-shaped secrets before pasting logs anywhere
+$ cat crash.log | ctxtrim redact
+api_key=[ctxtrim redacted sha256=f4ae5f38ccec]
+
 # share one context budget across several tool outputs
 $ ctxtrim split --names log,db --need build.log --need db.json --total 4000
 
 # prove later that nothing was edited
-$ ctxtrim verify journal.jsonl
+$ ctxtrim verify journal.jsonl --stats
 journal OK: 3 record(s)
+kinds: shrink x3 | span: 2026-11-29T10:00:00Z .. 2026-11-29T10:04:12Z (seq 1-3)
 ```
 
 ### MCP server / 作为 MCP 服务器运行
@@ -72,7 +82,9 @@ MCP client can call ctxtrim as tools — add one block to your client config:
 { "mcpServers": { "ctxtrim": { "command": "ctxtrim", "args": ["serve"] } } }
 ```
 
-Tools exposed: `ctxtrim_shrink`, `ctxtrim_audit`, `ctxtrim_split`.
+Tools exposed: `ctxtrim_shrink`, `ctxtrim_audit`, `ctxtrim_split`,
+`ctxtrim_verify`, `ctxtrim_redact`. Protocol versions negotiated:
+2024-11-05 / 2025-03-26 / 2025-06-18.
 
 ```bash
 # or from source
@@ -82,14 +94,15 @@ python -m ctxtrim.mcp_server
 More recipes (Claude Code hook, in-process library wrapper): [docs/integrate.md](docs/integrate.md)
 
 ```python
-from ctxtrim import compress, audit, allocate_pairs, Journal
+from ctxtrim import compress, audit, allocate_pairs, redact, Journal
 
-res = compress(tool_output, budget=2000, profile="balanced")
+res = compress(tool_output, budget=2000, profile="auto")
 res.ratio          # 0.483 — chars saved
 res.trail()        # per-strategy accounting, exactly what ran
 res.text           # still valid JSON if the input was JSON
 
 findings = audit(untrusted_text)          # prompt-injection & payload heuristics
+clean, n = redact(untrusted_text)         # secrets -> sha256 markers
 budgets = allocate_pairs(["log", "db"], [len(a), len(b)], 4000)
 
 Journal("journal.jsonl").append(kind="shrink",
@@ -99,60 +112,90 @@ Journal("journal.jsonl").append(kind="shrink",
 
 ## Benchmarks / 基准
 
-`python tools/benchmark.py` (bundled & synthetic workloads, budget=2000):
+`ctxtrim bench` (built-in workloads, profile=balanced, budget=2000):
 
-| workload | original | ctxtrim | saved | still parses as JSON |
-|---|---:|---:|---:|---|
-| build_log.txt | 1,759 | 372 | **78.9%** | — |
-| tool_output.json | 3,696 | 1,911 | **48.3%** | ✅ yes |
-| test_runner_output | 58,199 | 40,847 | **29.8%** | — |
-| diff_400ctx | 13,177 | 323 | **97.5%** | — |
+| workload | original | ctxtrim | saved |
+|---|---:|---:|---:|
+| build_log.txt | 1,759 | 372 | **78.8%** |
+| tool_output.json | 3,696 | 1,911 | **48.3%** (still valid JSON) |
+| pytest_stream (400 pass + 1 fail) | 23,741 | 393 | **98.3%** (fail survives) |
+| go_test -v stream | 30,138 | 154 | **99.5%** |
+| diff_400ctx | 13,177 | 323 | **97.5%** |
+| ansi_colored_log | 9,237 | 93 | **99.0%** |
+| ndjson_log (repeated span ids) | 34,289 | 27,992 | **18.4%** (still valid NDJSON) |
 
-Deterministic end-to-end; the 67-test suite includes a byte-level determinism check.
+CI runs `benchmark --check`: every workload must stay above its
+compression floor, so effectiveness regressions break the build —
+deterministically, never timing-based. Deterministic end-to-end; the
+134-test suite includes a byte-level determinism check over randomized
+inputs.
 
 ## How it works / 工作原理
 
 Strategies run in a fixed order; each one is optional and reports its own
-savings. Lossless-ish strategies run always; the lossy head/tail cut runs
-only under a budget, only in the `tight` profile.
+savings. Line-based strategies share a single `split("\n")` pass (one join
+at the end), so the pipeline stays fast on megabyte inputs. Lossless-ish
+strategies run always; the lossy head/tail cut runs only under a budget,
+only in the `tight` profile.
 
 | # | strategy | what it does | lossy? |
 |---|---|---|---|
-| 1 | blob_placeholder | replaces giant base64/hex runs (>1200 chars) with `[ctxtrim blob N chars sha256=…]` | no* |
-| 2 | json_compact | drops null/empty fields, trims arrays to head-10+tail-10 with an elision marker, truncates giant string values — **output stays valid JSON** | near-lossless |
-| 3 | log_dedupe | collapses runs of ≥3 identical consecutive lines to `line + [ctxtrim repeat xN]` | no |
-| 4 | ws_normalize | strips trailing spaces, collapses blank-line runs, dedents common indent | no |
-| 5 | diff_collapse | collapses >8-line runs of unchanged diff context to 3+marker+3 | no* |
-| 6 | head_tail | cuts to budget keeping 70% head / 30% tail with an elision marker | **yes** |
+| 1 | ansi_strip | strips ANSI/OSC color & control escapes (unlocks exact-line dedupe) | no |
+| 2 | blob_placeholder | replaces giant base64/hex runs (>1200 chars) with `[ctxtrim blob N chars sha256=…]` | no* |
+| 3 | json_compact | drops null/empty fields, trims arrays to head-10+tail-10 with an elision marker, dedupes repeated long values (span ids, urls), truncates giant strings — **output stays valid JSON/NDJSON** | near-lossless |
+| 4 | url_trim | strips known tracking params (`utm_*`, `fbclid`, …) from long URLs | near-lossless |
+| 5 | log_dedupe | collapses runs of ≥3 identical consecutive lines to `line + [ctxtrim repeat xN]` | no |
+| 6 | ws_normalize | strips trailing spaces, collapses blank-line runs, dedents common indent | no |
+| 7 | prefix_trim | strips a long identical line prefix (timestamps, logger names) repeated on ≥80% of lines — recorded once in a marker | near-lossless |
+| 8 | stack_collapse | deep tracebacks (Python/JS/Java/Rust frames) keep first+last 3 frames | near-lossless |
+| 9 | test_collapse | dense passing-test streams collapse to a count; FAIL/ERROR lines always survive | near-lossless |
+| 10 | diff_collapse | collapses >8-line runs of unchanged diff context to 3+marker+3 | no* |
+| 11 | head_tail | cuts to budget keeping 70% head / 30% tail with an elision marker | **yes** |
 
-Profiles: `safe` (1–4, never loses content), `balanced` (1–5, default),
-`tight` (1–6, budget-aware).
+Profiles: `safe` (1–3, 5–6: never loses content), `balanced` (1–10, default),
+`tight` (1–11, budget-aware), `auto` (sniffs the content: JSON → `safe`,
+logs → `balanced`; a `--budget` always escalates to `tight`).
 
 \* elided content is replaced by a SHA-256 digest + exact byte count, so the
 omission is explicit, not silent.
+
+Inputs are CRLF-aware: a CRLF file comes back CRLF-consistent (markers
+included), and piped/file reads never crash on Windows codepages. For
+hundreds-of-megabytes logs, `shrink --stream` processes line batches with
+bounded memory (line-local strategies only).
 
 ### Audit rules / 审计规则
 
 `ctxtrim audit` scans untrusted text with deterministic heuristics (regex
 only, no model calls): instruction-override phrasing, role hijacking,
-spoofed system/chat-template tags, `curl … | sh` style exfiltration,
+spoofed system/chat-template tags (incl. fake `<system-reminder>`),
+agent tool-call spoofing (`<tool_call>`, `<function_results>`), jailbreak
+personas, cloud metadata endpoints, `curl … | sh` style exfiltration,
 destructive commands, credential-shaped literals, hidden/bidi Unicode,
-large encoded blobs. Findings carry severity, line numbers and a hint.
+large encoded blobs. Every matching line is counted; findings carry
+severity, line numbers and a hint. Lines may opt out with an inline
+`ctxtrim:ignore[rule]` — suppressed hits stay visible in the report.
+`--fail-on medium|high` sets the CI exit threshold. Full reference table
+with false-positive notes: [SECURITY.md](SECURITY.md).
 **Heuristics raise attention; they are not a security guarantee** — that
 honesty is part of the design.
 
 ### Journal / 审计日志
 
 `Journal` appends JSONL records where each record's SHA-256 covers the record
-and the previous record's hash. `verify()` walks the whole chain and reports
-exactly which record was edited or removed. Stdlib only, greppable, diffable.
+and the previous record's hash; appends are `fsync`ed. `verify()` walks the
+whole chain and reports exactly which record was edited or removed;
+`verify --stats` adds a kind histogram and time span. Stdlib only,
+greppable, diffable.
 
 ## Security posture / 安全姿态
 
 - **Zero runtime dependencies** — nothing to hijack in a supply chain; CI fails if `dependencies` stops being `[]`.
 - **No network, no process spawning, no dynamic execution** — `eval/exec/compile/__import__/subprocess/socket/urllib/pickle/ctypes` are banned from `src/` and a dedicated test enforces it.
 - **Deterministic transforms** — reviewed line by line; no model-in-the-loop rewriting of your content.
-- See [SECURITY.md](SECURITY.md) for the threat model and reporting policy.
+- **Opt-in safety gate** — `shrink --audit --max-risk N` refuses to emit high-risk output (exit 4) instead of feeding it to your agent.
+- **Secrets hygiene** — `ctxtrim redact` turns credential-shaped literals into SHA-256 markers before logs travel anywhere.
+- See [SECURITY.md](SECURITY.md) for the threat model, the full rule table and reporting policy.
 
 ## Comparison / 与同类项目的差异
 
@@ -169,12 +212,14 @@ Complementary, not competitive: use ctxtrim *inside* whatever harness you run.
 
 ## Requirements / 环境
 
-Python 3.9 – 3.13, any OS. Nothing else.
+Python 3.9 – 3.14, any OS. Nothing else.
 
 ## Roadmap / 路线图
 
-- [x] MCP server wrapper (`ctxtrim serve`) exposing shrink/audit/split as tools
-- [ ] Claude Code hook recipe (one-file integration guide)
+- [x] MCP server wrapper (`ctxtrim serve`) exposing shrink/audit/split/verify/redact as tools, with protocol-version negotiation
+- [x] Claude Code hook recipe ([docs/integrate.md](docs/integrate.md)) + agent-skill package ([skills/ctxtrim/SKILL.md](skills/ctxtrim/SKILL.md))
+- [x] redact command, audit suppressions & `--fail-on`, `--max-risk` gate (v0.2.0)
+- [x] auto profile, CRLF awareness, `--stream`, `bench --check` gate, shell completions, `.ctxtrim.json` config (v0.2.0)
 - [ ] pluggable custom strategies via entry points
 - [ ] optional token-accurate budgeting (tokenizer adapters, still optional deps)
 - [ ] `--report html` static audit report

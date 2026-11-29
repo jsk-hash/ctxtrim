@@ -127,9 +127,25 @@ def _blob_placeholder(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
 # fallback for streaming tool output.
 _ARRAY_KEEP = 10          # keep first/last N items of long arrays
 _VALUE_TRUNCATE = 1600    # max chars kept of any single string value
+_DUP_VALUE_MIN = 24       # repeated string values must be at least this long
+_DUP_VALUE_COUNT = 4      # ... and occur at least this often in one array
 
 
-def _compact_json(node: Any) -> Tuple[Any, int]:
+def _dup_value_counts(items: List[Any]) -> Counter:
+    """Frequency of long string values across the direct fields of the dicts
+    in a list (log-like arrays repeat span ids / urls / messages)."""
+    counter: Counter = Counter()
+    for item in items:
+        if isinstance(item, dict):
+            for v in item.values():
+                if isinstance(v, str) and len(v) >= _DUP_VALUE_MIN:
+                    counter[v] += 1
+    return counter
+
+
+def _compact_json(node: Any,
+                  dup_counts: Optional[Counter] = None,
+                  dup_seen: Optional[Dict[str, int]] = None) -> Tuple[Any, int]:
     """Return (new_node, chars_saved). Deterministic; order preserved."""
     saved = 0
     if isinstance(node, dict):
@@ -138,34 +154,50 @@ def _compact_json(node: Any) -> Tuple[Any, int]:
             if v is None or v == "" or v == [] or v == {}:
                 saved += len(json.dumps({k: v}, ensure_ascii=False)) - 2
                 continue
-            nv, s = _compact_json(v)
+            nv, s = _compact_json(v, dup_counts, dup_seen)
             saved += s
             out[k] = nv
         return out, saved
     if isinstance(node, list):
+        counts = _dup_value_counts(node)
         if len(node) > _ARRAY_KEEP * 2:
             head = node[:_ARRAY_KEEP]
             tail = node[-_ARRAY_KEEP:]
             elided = len(node) - _ARRAY_KEEP * 2
-            kept_head, s1 = _compact_json(head)
-            kept_tail, s2 = _compact_json(tail)
+            seen: Dict[str, int] = {}
+            kept_head, s1 = _compact_json(head, counts, seen)
+            kept_tail, s2 = _compact_json(tail, counts, seen)
             saved += s1 + s2
             dropped = json.dumps(node, ensure_ascii=False)
             marker_list = [{"ctxtrim_elided": elided}]
             saved += len(dropped) - len(json.dumps(kept_head + marker_list + kept_tail,
                                                    ensure_ascii=False))
             return kept_head + marker_list + kept_tail, saved
+        seen: Dict[str, int] = {}
         out_items = []
         for item in node:
-            ni, s = _compact_json(item)
+            ni, s = _compact_json(item, counts, seen)
             saved += s
             out_items.append(ni)
         return out_items, saved
-    if isinstance(node, str) and len(node) > _VALUE_TRUNCATE:
-        kept = node[:_VALUE_TRUNCATE]
-        saved += len(node) - len(kept)
-        return kept + _marker("string", "+{} chars sha256={}".format(
-            len(node) - _VALUE_TRUNCATE, _short_sha(node))), saved
+    if isinstance(node, str):
+        if dup_counts is not None and dup_seen is not None \
+                and len(node) >= _DUP_VALUE_MIN \
+                and dup_counts.get(node, 0) >= _DUP_VALUE_COUNT:
+            seen_n = dup_seen.get(node, 0)
+            dup_seen[node] = seen_n + 1
+            if seen_n > 0:
+                marker = _marker("dup", "sha256={} repeat {} of {}".format(
+                    _short_sha(node), seen_n + 1, dup_counts[node]))
+                saved += len(node) - len(marker)
+                return marker, saved
+            return node, saved  # first occurrence stays verbatim
+        if len(node) > _VALUE_TRUNCATE:
+            kept = node[:_VALUE_TRUNCATE]
+            saved += len(node) - len(kept)
+            return kept + _marker("string", "+{} chars sha256={}".format(
+                len(node) - _VALUE_TRUNCATE, _short_sha(node))), saved
+        return node, saved
     return node, saved
 
 
@@ -191,13 +223,16 @@ def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
     good = [p for p in parsed if p[1] is not None]
     if len(good) < 0.8 * len(nonblank):
         return None
+    # repeated long values (span/trace ids, urls) are counted ACROSS lines
+    counts = _dup_value_counts([node for _, node in good])
+    seen: Dict[str, int] = {}
     out_lines: List[str] = []
     compacted = 0
     for i, node in parsed:
         if node is None:
             out_lines.append(lines[i])
             continue
-        compact, saved = _compact_json(node)
+        compact, saved = _compact_json(node, counts, seen)
         if saved <= 0:
             out_lines.append(lines[i])
             continue
@@ -483,11 +518,14 @@ def _test_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], st
         del run[:]
 
     for ln in lines:
-        if ln.strip():
-            run.append(ln)
-        else:
+        if not ln.strip():
             flush()
             out.append(ln)
+        elif _FAILISH_RE.search(ln):
+            flush()          # a failure line ends a passing run — and survives
+            out.append(ln)
+        else:
+            run.append(ln)
     flush()
     if saved_runs == 0:
         return lines, ""

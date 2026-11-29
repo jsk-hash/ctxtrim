@@ -45,15 +45,24 @@ def _sha256(data: str) -> str:
 
 
 def _read(path: str) -> str:
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    # newline="" keeps CRLF line endings intact (default translation to LF
+    # would silently defeat the CRLF-aware pipeline)
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
         return fh.read()
+
+
+def _read_stdin() -> str:
+    """Read stdin raw (bypassing universal-newline translation) so CRLF
+    input survives, then decode."""
+    data = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else b""
+    return data.decode("utf-8", "replace")
 
 
 def _read_input(args: argparse.Namespace, what: str = "input") -> Optional[str]:
     """Read from the given path, explicit --stdin, or (new) auto-detect a
     pipe: no path + non-TTY stdin reads stdin, ripgrep-style."""
     if getattr(args, "stdin", False):
-        return sys.stdin.read()
+        return _read_stdin()
     if args.path:
         return _read(args.path)
     try:
@@ -61,14 +70,14 @@ def _read_input(args: argparse.Namespace, what: str = "input") -> Optional[str]:
     except (AttributeError, ValueError):  # closed/replaced stdin
         tty = True
     if not tty:
-        return sys.stdin.read()
+        return _read_stdin()
     print("error: provide a PATH or --stdin (or pipe text on stdin)",
           file=sys.stderr)
     return None
 
 
 def _print_preview(text: str, limit: int) -> None:
-    lines = text.split("\n")
+    lines = text.splitlines()
     for ln in lines[:limit]:
         print(ln)
     if len(lines) > limit:
@@ -381,7 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help=argparse.SUPPRESS)
     bp.add_argument("--budget", action=_BenchAction, type=int, default=None,
                     help=argparse.SUPPRESS)
-    bp.add_argument("--check", action=_BenchAction, default=None,
+    bp.add_argument("--check", action=_BenchAction, nargs=0, default=None,
                     help="exit 1 when a workload misses its compression floor")
     bp.set_defaults(func=_cmd_bench, bench_args=[])
 

@@ -3,6 +3,66 @@
 All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [0.2.0] - 2026-11-29
+
+Thirty improvements across creativity, performance, security, compatibility
+and UX — each traced to a pattern observed in the 1089-repo survey
+([docs/optimization-30.md](docs/optimization-30.md)).
+
+### Added
+- New compression strategies: `ansi_strip` (ANSI/OSC escapes),
+  `prefix_trim` (repeated timestamps/logger prefixes, recorded in a marker),
+  `stack_collapse` (deep tracebacks keep first/last frames),
+  `test_collapse` (dense passing-test streams collapse; FAIL/ERROR always
+  survive), `url_trim` (known tracking params stripped from long URLs).
+- `json_compact` now handles NDJSON (one JSON value per line) and dedupes
+  repeated long string values (span/trace ids, urls) across documents while
+  staying valid JSON.
+- `auto` profile: content sniffing picks `safe` for JSON, `balanced` for
+  logs; a budget always escalates to `tight`.
+- `redact` command + library call: credential-shaped literals become
+  `[ctxtrim redacted sha256=…]` markers.
+- New audit rules: tool-call spoofing, jailbreak personas, cloud metadata
+  endpoints, fake `<system-reminder>` tags; findings now count every
+  matching line (previously capped at 5).
+- Inline audit suppressions: `ctxtrim:ignore` / `ctxtrim:ignore[rule]`,
+  always reported (`audit --show-suppressed`), never silent.
+- `audit --fail-on {low,medium,high}` for CI exit thresholds.
+- `shrink --audit` and `--max-risk N`: audit the input, refuse to emit
+  output above the risk gate (exit 4).
+- `shrink --stream`: bounded-memory line-batch mode for huge logs
+  (line-local strategies only; documented).
+- `shrink --quiet / --stats-only / --preview N` for hook-friendly output.
+- stdin auto-detection: no path + piped stdin reads the pipe (ripgrep-style).
+- `.ctxtrim.json` config files (project then home; CLI wins; bad configs
+  warn and are ignored).
+- `ctxtrim bench` subcommand with built-in workloads and `--check`
+  compression-floor gate (deterministic; wired into CI).
+- `ctxtrim completions {bash,zsh,fish}` generated from the argparse tree.
+- `verify --stats` (kind histogram + time span); journal appends are
+  `fsync`ed; `verify_text()` for in-memory chains.
+- MCP: protocol-version negotiation (2024-11-05 / 2025-03-26 / 2025-06-18),
+  tool execution errors as `isError` results, `ctxtrim_verify` and
+  `ctxtrim_redact` tools.
+- Agent-skill package: [skills/ctxtrim/SKILL.md](skills/ctxtrim/SKILL.md);
+  Claude Code hook recipe completed in docs/integrate.md.
+- `py.typed` marker (PEP 561); Python 3.14 added to CI matrix and
+  classifiers.
+- 67 new/updated tests (134 total) including randomized-input determinism
+  checks.
+
+### Changed
+- Pipeline refactor: line strategies share one split/join per run; early
+  exits skip strategies that cannot apply (no ESC byte, short inputs).
+- CRLF-aware: CRLF inputs return CRLF-consistent (markers included); file
+  and pipe reads no longer let text-mode translation hide line endings.
+- Windows pipes switch to UTF-8 output (consoles keep their encoding,
+  `errors="replace"` everywhere) — no more UnicodeEncodeError on cp936.
+
+### Fixed
+- test-runner-shaped output compressed at ~30% before; dense pytest/go -v
+  streams now compress 95%+ while failures survive.
+
 ## [0.1.0] - 2026-11-29
 
 First public release.
