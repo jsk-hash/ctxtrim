@@ -113,8 +113,6 @@ class TestSingleFile(unittest.TestCase):
         with open(committed, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), self._built_text)
 
-    def test_version_and_help(self):
-
     def _run_single(self, argv, stdin_text=None):
         return subprocess.run([sys.executable, self.single] + argv,
                               input=stdin_text, capture_output=True,
