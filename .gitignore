@@ -13,3 +13,5 @@ build_test_pkg/
 pip_*.txt
 .DS_Store
 Thumbs.db
+.tmp-*.md
+.upgrade-lock
