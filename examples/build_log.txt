@@ -1,0 +1,59 @@
+[INFO] build started, project=webapp
+[INFO] compiling src/index.ts
+[WARN] deprecation: `fs.rmdir` used in src/upload.ts:41
+[INFO] compiling src/upload.ts
+[INFO] compiling src/upload.ts
+
+
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[INFO] bundling 1024 modules
+[ERROR] TS2339: property 'uploadUrl' does not exist on type 'Config' (src/upload.ts:88)
+[ERROR] build failed with 1 error

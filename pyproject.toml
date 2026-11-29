@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctxtrim"
+version = "0.1.0"
+description = "Zero-dependency, deterministic context middleware for coding agents: shrink tool outputs before they hit the context, audit them for prompt injection, and prove it with a tamper-evident log."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "The ctxtrim Authors" }]
+keywords = ["llm", "agents", "context-window", "token", "prompt-injection", "mcp", "claude-code", "developer-tools"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Text Processing :: Filters",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+ctxtrim = "ctxtrim.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ctxtrim/ctxtrim"
+Issues = "https://github.com/ctxtrim/ctxtrim/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
