@@ -455,10 +455,19 @@ class TestCLIUX(unittest.TestCase):
         self.assertIn("suppressed", p.stdout)
 
     def test_shrink_preview_and_stats_only(self):
-        p = run_cli(["shrink", "--stdin", "--preview", "1"], "a\nb\nc\nd\n")
+        # long text: head+tail preview with elision marker in the middle
+        p = run_cli(["shrink", "--stdin", "--preview", "1"],
+                    "\n".join("line%02d" % i for i in range(10)))
         self.assertEqual(p.returncode, 0)
-        self.assertIn("[ctxtrim preview: 1 of 4 lines", p.stdout)
+        self.assertIn("[ctxtrim preview: 2 of 10 lines (first 1 + last 1)",
+                      p.stdout)
+        self.assertIn("line00", p.stdout)
+        self.assertIn("line09", p.stdout)
+        self.assertNotIn("line05", p.stdout)
         self.assertIn("output sha256:", p.stdout)
+        # short text: shown whole, honestly labeled
+        p1 = run_cli(["shrink", "--stdin", "--preview", "1"], "a\nb\nc\nd\n")
+        self.assertIn("[ctxtrim preview: all 4 lines shown", p1.stdout)
         p2 = run_cli(["shrink", "--stdin", "--stats-only"], "a\nb\n")
         self.assertEqual(p2.returncode, 0)
         self.assertNotIn("b", p2.stdout)

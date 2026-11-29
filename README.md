@@ -38,6 +38,7 @@ LLM 之前调用它。相同输入必得相同输出,每个字符的去向都有
 
 ```bash
 pip install ctxtrim        # or: pip install git+https://github.com/jsk-hash/ctxtrim.git
+ctxtrim demo               # 30 seconds: watch it shrink a sample, right now
 ```
 
 ```bash
@@ -48,16 +49,24 @@ $ ctxtrim shrink build.log --profile balanced
 ctxtrim: 1759 -> 372 chars (78.9% saved, 1 strategies)
 
 # or let ctxtrim sniff the content and pick the profile
-$ some-cmd | ctxtrim shrink --auto --budget 2000
-$ ctxtrim shrink pytest.log --stats-only        # just the summary line
-$ ctxtrim shrink pytest.log --preview 20        # first 20 lines + digest
+$ some-cmd | ctxtrim shrink --auto --budget 2000      # '-' reads stdin too
+$ ctxtrim shrink pytest.log --stats-only              # just the summary line
+$ ctxtrim shrink pytest.log --preview 10              # first+last 10 lines
 
-# respect a hard budget (lossy cut only as a last resort)
+# batch a whole directory: report by default, write only if you ask
+$ ctxtrim shrink logs/ --ext log,txt,json             # table report
+$ ctxtrim shrink logs/ --ext log --in-place           # rewrite in place
+$ ctxtrim shrink logs/ --ext log --out-dir clean/     # compressed copies
+
+# write results to a file (hook-friendly; line endings kept)
+$ ctxtrim shrink build.log -o build.trimmed.log
+
+# respect a hard budget (JSON stays parseable whenever possible)
 $ ctxtrim shrink huge.json --budget 2000 --profile tight
 
 # audit untrusted text before it enters your agent's context
 $ ctxtrim audit untrusted.txt
-ctxtrim audit: risk score 60/100
+ctxtrim audit: risk score 60/100 (high)
   [HIGH] instruction-override x1 lines=3 — Text asks the model to ignore its instructions...
 
 # redact credential-shaped secrets before pasting logs anywhere
@@ -72,6 +81,9 @@ $ ctxtrim verify journal.jsonl --stats
 journal OK: 3 record(s)
 kinds: shrink x3 | span: 2026-11-29T10:00:00Z .. 2026-11-29T10:04:12Z (seq 1-3)
 ```
+
+More questions? [docs/faq.md](docs/faq.md) — privacy, determinism, JSON
+validity, Windows quirks, and what ctxtrim is *not*.
 
 ### MCP server / 作为 MCP 服务器运行
 
@@ -150,10 +162,11 @@ only in the `tight` profile.
 | 8 | stack_collapse | deep tracebacks (Python/JS/Java/Rust frames) keep first+last 3 frames | near-lossless |
 | 9 | test_collapse | dense passing-test streams collapse to a count; FAIL/ERROR lines always survive | near-lossless |
 | 10 | diff_collapse | collapses >8-line runs of unchanged diff context to 3+marker+3 | no* |
-| 11 | head_tail | cuts to budget keeping 70% head / 30% tail with an elision marker | **yes** |
+| 11 | json_budget | budget-only: progressive structure-aware compaction keeps JSON parseable while meeting a hard budget | near-lossless |
+| 12 | head_tail | cuts to budget keeping 70% head / 30% tail with an elision marker — last resort after json_budget | **yes** |
 
 Profiles: `safe` (1–3, 5–6: never loses content), `balanced` (1–10, default),
-`tight` (1–11, budget-aware), `auto` (sniffs the content: JSON → `safe`,
+`tight` (1–12, budget-aware), `auto` (sniffs the content: JSON → `safe`,
 logs → `balanced`; a `--budget` always escalates to `tight`).
 
 \* elided content is replaced by a SHA-256 digest + exact byte count, so the
@@ -220,6 +233,7 @@ Python 3.9 – 3.14, any OS. Nothing else.
 - [x] Claude Code hook recipe ([docs/integrate.md](docs/integrate.md)) + agent-skill package ([skills/ctxtrim/SKILL.md](skills/ctxtrim/SKILL.md))
 - [x] redact command, audit suppressions & `--fail-on`, `--max-risk` gate (v0.2.0)
 - [x] auto profile, CRLF awareness, `--stream`, `bench --check` gate, shell completions, `.ctxtrim.json` config (v0.2.0)
+- [x] directory batch mode, `-o/--in-place`, structure-aware JSON budget cuts, weighted budget allocation, golden-output compat lock, `demo` command (v0.3.0)
 - [ ] pluggable custom strategies via entry points
 - [ ] optional token-accurate budgeting (tokenizer adapters, still optional deps)
 - [ ] `--report html` static audit report

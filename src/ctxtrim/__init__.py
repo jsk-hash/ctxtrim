@@ -10,7 +10,7 @@ from .budget import allocate, allocate_pairs
 from .journal import Journal, stats, verify, verify_text
 from .strategies import CompressResult, Step, compress, compress_stream
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "allocate",

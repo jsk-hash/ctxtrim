@@ -184,6 +184,15 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": SERVER_INFO,
+            "instructions": (
+                "ctxtrim deterministically shrinks tool text before it enters "
+                "the model context and audits it for prompt injection. Call "
+                "ctxtrim_shrink on large tool outputs (logs/JSON/diffs), "
+                "ctxtrim_audit on untrusted text, ctxtrim_redact when secrets "
+                "may be present, ctxtrim_split to share one budget across "
+                "several outputs, ctxtrim_verify to check a journal chain. "
+                "All transforms are deterministic; heuristics are advisory, "
+                "not a guarantee."),
         })
     if method.startswith("notifications/"):
         return None

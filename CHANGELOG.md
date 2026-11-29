@@ -3,6 +3,50 @@
 All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [0.3.0] - 2026-11-30
+
+Twenty high-value polish items (see [docs/polish-20.md](docs/polish-20.md))
+under the theme "好用，人人爱用" — with **zero behavior change** for
+existing invocations, enforced by a new golden-output compatibility test.
+
+### Added
+- `ctxtrim demo`: one-command first impression (dense sample + benchmark table).
+- Directory batch mode: `ctxtrim shrink logs/ --ext log,txt [--in-place |
+  --out-dir DIR]` — report-only by default, `.ctxtrimignore` support,
+  dot-file skipping, `--max-mb` cap (default 20 MB), deterministic ordering,
+  `--json` report, per-file journal records.
+- `-o/--out FILE` and `--in-place` for `shrink` and `redact` (UTF-8 output,
+  original line endings preserved); hook recipes simplified to one line.
+- `-` as path = stdin (classic convention; `--stdin` unchanged).
+- Structure-aware JSON budget cuts (`json_budget`, tight profile): when a
+  hard budget bites, JSON is shrunk progressively (arrays 3+3 → 1+1, values
+  400 → 120 chars) to stay **parseable**; head/tail remains the honest
+  last-resort byte cut.
+- `allocate` / `allocate_pairs` optional `weights` parameter: importance-
+  weighted budget sharing (default equal weights — fully compatible).
+- `risk_label(score)`: clean / low / elevated / high banding in human and
+  `--json` audit output.
+- `--preview N` now shows first **and** last N lines (errors live at the
+  tail); short outputs are shown whole and labeled honestly.
+- Friendly errors: missing files say so (with a stdin hint), permission
+  errors say so, typo'd subcommands get did-you-mean (exit codes unchanged).
+- Bare `ctxtrim` prints a quick-start overview (exit code unchanged at 2).
+- `shrink --json` gains `profile` + `ctxtrim_version` provenance fields.
+- `--stream` now warns loudly instead of silently ignoring `--journal` /
+  `--budget`, and rejects `-o`/`--in-place`.
+- MCP `initialize` result carries an `instructions` field describing when
+  to call each tool.
+- Golden-output compatibility test: SHA-256 digests of example × profile
+  outputs pin existing behavior — any silent behavior change breaks CI.
+- docs/faq.md (privacy, determinism, JSON validity, Windows quirks).
+- Python 3.9 compatibility maintained; new tests bring the suite to 171.
+
+### Fixed
+- Deeply nested JSON (2000+ levels) no longer risks `RecursionError` — the
+  JSON strategies degrade gracefully to pass-through.
+- `.ctxtrimignore` directory patterns (`sub/`) and `--max-mb` skipping now
+  behave as documented in batch mode.
+
 ## [0.2.0] - 2026-11-29
 
 Thirty improvements across creativity, performance, security, compatibility

@@ -23,17 +23,17 @@ $ ctxtrim serve <<< '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 ## 2. Claude Code hook(对 Bash 工具输出统一瘦身)
 
 在项目 `.claude/settings.json` 里加一个 PostToolUse hook,把命令输出先过一遍
-ctxtrim 再进入上下文(压完写回临时文件):
+ctxtrim 再进入上下文——`--in-place` 一行搞定"落盘 → 覆盖 → agent 读压缩版":
 
 ```json
 { "hooks": { "PostToolUse": [ {
     "matcher": "Bash",
     "hooks": [ { "type": "command",
-      "command": "ctxtrim shrink --auto --budget 2000 --stats-only \"$CLAUDE_TOOL_OUTPUT_FILE\" >/dev/null 2>&1 || true" } ] } ] } }
+      "command": "ctxtrim shrink --auto --budget 2000 --quiet --in-place \"$CLAUDE_TOOL_OUTPUT_FILE\" >/dev/null 2>&1 || true" } ] } ] } }
 ```
 
-(以你所用版本的 hook 字段为准;思路是"输出落盘 → shrink 覆盖 → agent 读压缩版"。
-`--auto` 会按内容嗅探选档;`--stats-only` 保证 hook 日志干净。)
+(以你所用版本的 hook 字段为准。`--auto` 按内容嗅探选档;`--in-place` 直接覆盖
+原文件,不再需要 shell 重定向黑魔法;`--quiet` 保证 hook 日志干净。)
 
 同样的思路适用于任何带 hook/包装器的 harness(Codex、OpenClaw、自研 runner):
 找到"工具输出进入模型之前"的那一行代码或配置,插一句 ctxtrim 即可。

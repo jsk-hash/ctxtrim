@@ -145,8 +145,15 @@ def _dup_value_counts(items: List[Any]) -> Counter:
 
 def _compact_json(node: Any,
                   dup_counts: Optional[Counter] = None,
-                  dup_seen: Optional[Dict[str, int]] = None) -> Tuple[Any, int]:
-    """Return (new_node, chars_saved). Deterministic; order preserved."""
+                  dup_seen: Optional[Dict[str, int]] = None,
+                  array_keep: Optional[int] = None,
+                  value_truncate: Optional[int] = None) -> Tuple[Any, int]:
+    """Return (new_node, chars_saved). Deterministic; order preserved.
+
+    array_keep / value_truncate override the default limits (used by the
+    budget-aware json_budget strategy to shrink progressively harder)."""
+    keep = _ARRAY_KEEP if array_keep is None else array_keep
+    trunc = _VALUE_TRUNCATE if value_truncate is None else value_truncate
     saved = 0
     if isinstance(node, dict):
         out = {}
@@ -154,19 +161,19 @@ def _compact_json(node: Any,
             if v is None or v == "" or v == [] or v == {}:
                 saved += len(json.dumps({k: v}, ensure_ascii=False)) - 2
                 continue
-            nv, s = _compact_json(v, dup_counts, dup_seen)
+            nv, s = _compact_json(v, dup_counts, dup_seen, array_keep, value_truncate)
             saved += s
             out[k] = nv
         return out, saved
     if isinstance(node, list):
         counts = _dup_value_counts(node)
-        if len(node) > _ARRAY_KEEP * 2:
-            head = node[:_ARRAY_KEEP]
-            tail = node[-_ARRAY_KEEP:]
-            elided = len(node) - _ARRAY_KEEP * 2
+        if len(node) > keep * 2:
+            head = node[:keep]
+            tail = node[-keep:]
+            elided = len(node) - keep * 2
             seen: Dict[str, int] = {}
-            kept_head, s1 = _compact_json(head, counts, seen)
-            kept_tail, s2 = _compact_json(tail, counts, seen)
+            kept_head, s1 = _compact_json(head, counts, seen, array_keep, value_truncate)
+            kept_tail, s2 = _compact_json(tail, counts, seen, array_keep, value_truncate)
             saved += s1 + s2
             dropped = json.dumps(node, ensure_ascii=False)
             marker_list = [{"ctxtrim_elided": elided}]
@@ -176,7 +183,7 @@ def _compact_json(node: Any,
         seen: Dict[str, int] = {}
         out_items = []
         for item in node:
-            ni, s = _compact_json(item, counts, seen)
+            ni, s = _compact_json(item, counts, seen, array_keep, value_truncate)
             saved += s
             out_items.append(ni)
         return out_items, saved
@@ -192,11 +199,11 @@ def _compact_json(node: Any,
                 saved += len(node) - len(marker)
                 return marker, saved
             return node, saved  # first occurrence stays verbatim
-        if len(node) > _VALUE_TRUNCATE:
-            kept = node[:_VALUE_TRUNCATE]
+        if len(node) > trunc:
+            kept = node[:trunc]
             saved += len(node) - len(kept)
             return kept + _marker("string", "+{} chars sha256={}".format(
-                len(node) - _VALUE_TRUNCATE, _short_sha(node))), saved
+                len(node) - trunc, _short_sha(node))), saved
         return node, saved
     return node, saved
 
@@ -251,17 +258,58 @@ def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             node = json.loads(text)
         except ValueError:
             node = None
+        except RecursionError:
+            return text, ""  # absurdly deep nesting: leave it alone
         if node is not None:
-            compact, saved = _compact_json(node)
+            try:
+                compact, saved = _compact_json(node)
+            except RecursionError:
+                return text, ""
             if saved > 0:
                 out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
                 return out, "JSON compacted (empty fields dropped, arrays/values trimmed)"
             return text, ""
-    nd = _compact_ndjson(text)
+    try:
+        nd = _compact_ndjson(text)
+    except RecursionError:
+        return text, ""
     if nd is not None:
         out, compacted, total = nd
         return out, "NDJSON compacted ({}/{} JSON lines)".format(compacted, total)
     return text, ""
+
+
+# --- budget-aware JSON shrink: progressive structure-aware compaction so a
+# hard budget produces *still-parseable* JSON whenever possible; only when
+# even the most aggressive level does not fit does head_tail cut the bytes.
+_JSON_BUDGET_LEVELS = (
+    (3, 400),   # arrays keep 3 head+3 tail, string values capped at 400
+    (1, 120),   # most aggressive: 1+1 items, 120-char values
+)
+
+
+def _json_budget(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    budget = ctx.get("budget")
+    if not budget or len(text) <= budget:
+        return text, ""
+    if text.strip()[:1] not in ("{", "["):
+        return text, ""
+    try:
+        node = json.loads(text)
+    except (ValueError, RecursionError):
+        return text, ""
+    for keep, trunc in _JSON_BUDGET_LEVELS:
+        try:
+            compact, _saved = _compact_json(node, array_keep=keep,
+                                            value_truncate=trunc)
+            out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+        except RecursionError:
+            return text, ""
+        if len(out) <= budget:
+            return out, ("JSON shrunk to budget structure-aware "
+                         "(still valid JSON, arrays {}+{}, values {} chars)".format(
+                             keep, keep, trunc))
+    return text, ""  # head_tail remains the last-resort byte cut
 
 
 # --- URL tracking-parameter strip: only long URLs (>=80 chars) that carry
@@ -572,6 +620,7 @@ TEXT_STRATEGIES = {
     "blob_placeholder": _blob_placeholder,
     "json_compact": _json_compact,
     "url_trim": _url_trim,
+    "json_budget": _json_budget,
     "head_tail": _head_tail,
 }
 
@@ -594,7 +643,7 @@ PROFILES: Dict[str, List[str]] = {
                  "test_collapse", "diff_collapse"],
     "tight": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
               "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
-              "test_collapse", "diff_collapse", "head_tail"],
+              "test_collapse", "diff_collapse", "json_budget", "head_tail"],
 }
 
 # strategies that compress_stream() applies (bounded memory, chunk-local)

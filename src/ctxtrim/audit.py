@@ -164,6 +164,18 @@ def risk_score(findings: List[Finding]) -> int:
     return int(min(100, round(score)))
 
 
+def risk_label(score: int) -> str:
+    """Human-readable banding of a risk score (deterministic):
+    clean (0) / low (1-29) / elevated (30-59) / high (60+)."""
+    if score <= 0:
+        return "clean"
+    if score < 30:
+        return "low"
+    if score < 60:
+        return "elevated"
+    return "high"
+
+
 # ---------------------------------------------------------------- redaction
 
 # capture-shaped credential patterns: group 1 = value to replace

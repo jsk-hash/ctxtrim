@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxtrim"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency, deterministic context middleware for coding agents: shrink tool outputs before they hit the context, audit them for prompt injection, and prove it with a tamper-evident log."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -37,6 +37,8 @@ ctxtrim = "ctxtrim.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/jsk-hash/ctxtrim"
+Documentation = "https://github.com/jsk-hash/ctxtrim/tree/main/docs"
+Changelog = "https://github.com/jsk-hash/ctxtrim/blob/main/CHANGELOG.md"
 Issues = "https://github.com/jsk-hash/ctxtrim/issues"
 
 [tool.setuptools.packages.find]
