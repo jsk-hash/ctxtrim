@@ -79,6 +79,8 @@ Tools exposed: `ctxtrim_shrink`, `ctxtrim_audit`, `ctxtrim_split`.
 python -m ctxtrim.mcp_server
 ```
 
+More recipes (Claude Code hook, in-process library wrapper): [docs/integrate.md](docs/integrate.md)
+
 ```python
 from ctxtrim import compress, audit, allocate_pairs, Journal
 
