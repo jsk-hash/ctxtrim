@@ -96,10 +96,24 @@ class TestSingleFile(unittest.TestCase):
                             "--out", cls.single],
                            capture_output=True, text=True, timeout=120)
         assert b.returncode == 0, b.stderr
+        with open(cls.single, "r", encoding="utf-8") as fh:
+            cls._built_text = fh.read()
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
+
+    def test_committed_artifact_in_sync(self):
+        """dist-single/ctxtrim.py is committed as the download artifact; it
+        must be byte-identical to a fresh build from src."""
+        committed = os.path.join(os.path.dirname(__file__), "..",
+                                 "dist-single", "ctxtrim.py")
+        if not os.path.isfile(committed):
+            self.skipTest("dist-single/ctxtrim.py not present")
+        with open(committed, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), self._built_text)
+
+    def test_version_and_help(self):
 
     def _run_single(self, argv, stdin_text=None):
         return subprocess.run([sys.executable, self.single] + argv,
