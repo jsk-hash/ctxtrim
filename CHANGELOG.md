@@ -3,6 +3,38 @@
 All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [0.4.0] - 2026-11-30
+
+Zero-burden release ([docs/zero-burden.md](docs/zero-burden.md)): adopting
+ctxtrim must never require changing your AI vendor, your app form factor,
+or your workflow. Contains **breaking changes** (no external users yet, so
+we move fast) — the v0.3.0 byte-level behavior freeze is gone.
+
+### Changed (breaking)
+- **Default profile is now `auto`** in `compress()` and the CLI: JSON input
+  gets the `safe` profile, everything else `balanced`; a budget escalates to
+  `tight`. Pass an explicit profile for the old fixed behavior.
+- **Removed the golden-output behavior freeze.** Outputs may change between
+  versions; determinism within a version is still tested byte-for-byte, and
+  the permanent promises (JSON validity, no silent elision, no crashes) now
+  live in tests/test_invariants.py.
+
+### Added
+- Token-native budgets: `estimate_tokens()` (CJK-aware heuristic, zero
+  dependencies, ±30%), `CompressResult.est_tokens_in/out`, token counts in
+  summaries and `--json` reports, and `--budget-tokens N` (deterministic
+  escalation; JSON stays parseable whenever possible).
+- `ctxtrim init [--for claude-code|mcp|agents-md|shell|all] [--write-config]`:
+  prints ready-to-paste integration snippets for your setup.
+- Single-file distribution: `python tools/build_single.py` produces
+  `dist-single/ctxtrim.py` — one stdlib-only file (no exec/eval, plain text
+  assembly) with byte-identical CLI behavior to the package; built and
+  smoke-tested in the suite.
+- docs/adapters.md: zero-change recipes per form factor — shell pipes,
+  Claude Code, AGENTS.md readers (Codex/OpenClaw), Cursor, Gemini CLI,
+  LangChain/LlamaIndex, n8n, OpenWebUI, MCP desktop hosts, custom harnesses.
+- 12 new tests (194 total).
+
 ## [0.3.0] - 2026-11-30
 
 Twenty high-value polish items (see [docs/polish-20.md](docs/polish-20.md))

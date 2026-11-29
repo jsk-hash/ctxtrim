@@ -1,11 +1,18 @@
 # ctxtrim
 
-**Shrink tool outputs before they hit your agent's context — deterministically, auditably, with zero dependencies.**
-**在工具输出进入 agent 上下文之前把它瘦身——确定性、可审计、零依赖。**
+**Any AI vendor. Any setup — CLI, desktop app, or agent platform. One dumb pipe: your tool output goes in, a context-sized version comes out.**
+**任何 AI 厂商、任何形态——CLI、桌面应用、agent 平台。一条管道：工具输出进，上下文装得下的版本出。**
+
+Deterministic (same input → same output), auditable (prompt-injection
+heuristics + tamper-evident journal), zero dependencies, zero network,
+zero changes to how you use AI today.
+
+确定性（同输入必同输出）、可审计（提示注入启发式 + 防篡改日志）、零依赖、
+零联网、**零改动你当前的 AI 使用方式**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
-[![Tests](https://github.com/jsk-hash/ctxtrim/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/Tests-blue.svg)](.github/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](pyproject.toml)
 
 ![ctxtrim terminal demo](docs/demo.gif)
@@ -41,17 +48,32 @@ pip install ctxtrim        # or: pip install git+https://github.com/jsk-hash/ctx
 ctxtrim demo               # 30 seconds: watch it shrink a sample, right now
 ```
 
+Can't / won't pip install? **Single-file distribution** — one stdlib-only
+file, download and run ([build it](tools/build_single.py) or grab a release
+asset): `python ctxtrim.py shrink big.log --stats-only`
+
+Wire it into your setup with one command — it prints ready-to-paste
+snippets for your shape (and it never changes how you talk to your AI
+vendor): [docs/adapters.md](docs/adapters.md)
+
 ```bash
-# shrink a tool output (deterministic, rule-by-rule trail on stderr)
-$ ctxtrim shrink build.log --profile balanced
+ctxtrim init                          # hooks / MCP / AGENTS.md / shell blocks
+ctxtrim init --for claude-code        # just the Claude Code hook
+ctxtrim init --write-config           # write .ctxtrim.json (profile=auto)
+```
+
+```bash
+# shrink a tool output — zero flags: auto profile sniffs JSON vs logs
+$ ctxtrim shrink build.log
 [... compressed output ...]
 ---
-ctxtrim: 1759 -> 372 chars (78.9% saved, 1 strategies)
+ctxtrim: 1759 -> 372 chars (78.9% saved, ~440 -> 93 tokens, 1 strategies)
 
-# or let ctxtrim sniff the content and pick the profile
-$ some-cmd | ctxtrim shrink --auto --budget 2000      # '-' reads stdin too
-$ ctxtrim shrink pytest.log --stats-only              # just the summary line
-$ ctxtrim shrink pytest.log --preview 10              # first+last 10 lines
+# budgets in the unit you actually think in: model tokens (heuristic, no deps)
+$ some-cmd | ctxtrim shrink - --budget-tokens 1500
+$ ctxtrim shrink huge.json --budget 2000 --profile tight   # chars, if you prefer
+$ ctxtrim shrink pytest.log --stats-only                   # just the summary line
+$ ctxtrim shrink pytest.log --preview 10                   # first+last 10 lines
 
 # batch a whole directory: report by default, write only if you ask
 $ ctxtrim shrink logs/ --ext log,txt,json             # table report
@@ -165,9 +187,10 @@ only in the `tight` profile.
 | 11 | json_budget | budget-only: progressive structure-aware compaction keeps JSON parseable while meeting a hard budget | near-lossless |
 | 12 | head_tail | cuts to budget keeping 70% head / 30% tail with an elision marker — last resort after json_budget | **yes** |
 
-Profiles: `safe` (1–3, 5–6: never loses content), `balanced` (1–10, default),
-`tight` (1–12, budget-aware), `auto` (sniffs the content: JSON → `safe`,
-logs → `balanced`; a `--budget` always escalates to `tight`).
+Profiles: `safe` (1–3, 5–6: never loses content), `balanced` (1–10),
+`tight` (1–12, budget-aware), `auto` (**default** — sniffs the content:
+JSON → `safe`, logs → `balanced`; a `--budget`/`--budget-tokens` always
+escalates to `tight`).
 
 \* elided content is replaced by a SHA-256 digest + exact byte count, so the
 omission is explicit, not silent.
@@ -230,12 +253,13 @@ Python 3.9 – 3.14, any OS. Nothing else.
 ## Roadmap / 路线图
 
 - [x] MCP server wrapper (`ctxtrim serve`) exposing shrink/audit/split/verify/redact as tools, with protocol-version negotiation
-- [x] Claude Code hook recipe ([docs/integrate.md](docs/integrate.md)) + agent-skill package ([skills/ctxtrim/SKILL.md](skills/ctxtrim/SKILL.md))
+- [x] Claude Code hook recipe ([docs/integrate.md](docs/integrate.md)) + agent-skill package ([skills/ctxtrim/SKILL.md](skills/ctxtrim/SKILL.md)) + zero-change adapter guides ([docs/adapters.md](docs/adapters.md))
 - [x] redact command, audit suppressions & `--fail-on`, `--max-risk` gate (v0.2.0)
 - [x] auto profile, CRLF awareness, `--stream`, `bench --check` gate, shell completions, `.ctxtrim.json` config (v0.2.0)
-- [x] directory batch mode, `-o/--in-place`, structure-aware JSON budget cuts, weighted budget allocation, golden-output compat lock, `demo` command (v0.3.0)
+- [x] directory batch mode, `-o/--in-place`, structure-aware JSON budget cuts, weighted budget allocation, `demo` command (v0.3.0)
+- [x] **zero-burden release**: `auto` by default (zero flags), token budgets (`--budget-tokens`), `ctxtrim init` scaffolder, single-file distribution (v0.4.0)
 - [ ] pluggable custom strategies via entry points
-- [ ] optional token-accurate budgeting (tokenizer adapters, still optional deps)
+- [ ] optional exact tokenization (real tokenizer adapters, still optional deps)
 - [ ] `--report html` static audit report
 
 ## Contributing / 参与

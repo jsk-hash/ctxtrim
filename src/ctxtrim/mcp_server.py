@@ -40,9 +40,12 @@ TOOLS = [
                 "text": {"type": "string", "description": "content to shrink"},
                 "budget": {"type": "integer",
                            "description": "soft character budget (lossy cut only if needed)"},
+                "budget_tokens": {"type": "integer",
+                                  "description": "soft budget in model tokens "
+                                                 "(heuristic); overrides budget"},
                 "profile": {"type": "string",
                             "enum": ["safe", "balanced", "tight", "auto"],
-                            "default": "balanced"},
+                            "default": "auto"},
             },
             "required": ["text"],
         },
@@ -112,10 +115,17 @@ def _sha(data: str) -> str:
 
 def _tool_shrink(args: Dict[str, Any]) -> str:
     text = args["text"]
-    res = compress(text, budget=args.get("budget"), profile=args.get("profile", "balanced"))
+    profile = args.get("profile", "auto")
+    if args.get("budget_tokens"):
+        res = compress_to_token_budget(text, int(args["budget_tokens"]),
+                                       profile=profile)
+    else:
+        res = compress(text, budget=args.get("budget"), profile=profile)
     report = {
         "original_chars": res.original_chars,
         "final_chars": res.final_chars,
+        "est_tokens_in": res.est_tokens_in,
+        "est_tokens_out": res.est_tokens_out,
         "ratio": round(res.ratio, 4),
         "input_sha256": _sha(text),
         "output_sha256": _sha(res.text),

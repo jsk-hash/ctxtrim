@@ -209,7 +209,7 @@ class TestCLIUX3(unittest.TestCase):
     def test_shrink_json_provenance_fields(self):
         p = run_cli(["shrink", "--stdin", "--json"], "dup\n" * 5)
         report = json.loads(p.stdout)
-        self.assertEqual(report["profile"], "balanced")
+        self.assertEqual(report["profile"], "auto")  # v0.4.0: auto is default
         self.assertEqual(report["ctxtrim_version"], __version__)
 
     def test_stream_warns_on_unsupported_combos(self):

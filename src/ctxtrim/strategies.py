@@ -43,6 +43,8 @@ class CompressResult:
     text: str
     original_chars: int
     steps: List[Step] = field(default_factory=list)
+    est_tokens_in: int = 0
+    est_tokens_out: int = 0
 
     @property
     def final_chars(self) -> int:
@@ -59,8 +61,10 @@ class CompressResult:
         return [s.as_dict() for s in self.steps]
 
     def summary(self) -> str:
-        return ("{} -> {} chars ({:.1%} saved, {} strategies)".format(
-            self.original_chars, self.final_chars, self.ratio, len(self.steps)))
+        return ("{} -> {} chars ({:.1%} saved, ~{} -> {} tokens, "
+                "{} strategies)".format(
+                    self.original_chars, self.final_chars, self.ratio,
+                    self.est_tokens_in, self.est_tokens_out, len(self.steps)))
 
 
 Mark = str  # elision marker template
@@ -680,14 +684,29 @@ def _resolve_auto(text: str, budget: Optional[int]) -> str:
 
 # ---------------------------------------------------------------- public API
 
+# token estimation, zero-dependency: CJK ideographs/kana/hangul count ~1
+# token per character, everything else ~4 characters per token. It is a
+# deterministic heuristic (±30%), not a tokenizer — good enough for budgets.
+_CJK_RE = re.compile("[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate model-token count for *text* without any tokenizer library."""
+    if not text:
+        return 0
+    cjk = len(_CJK_RE.findall(text))
+    rest = len(text) - cjk
+    return cjk + (rest + 3) // 4
+
 
 def compress(text: str, budget: Optional[int] = None,
-             profile: str = "balanced") -> CompressResult:
+             profile: str = "auto") -> CompressResult:
     """Shrink *text* deterministically.
 
     budget      : soft character budget; only the final (lossy) strategy may
                   cut content, and only if earlier strategies were not enough.
-    profile     : "safe" | "balanced" | "tight" | "auto" (see PROFILES).
+    profile     : "auto" (default — sniffs content) | "safe" | "balanced"
+                  | "tight" (see PROFILES).
     """
     if budget is not None and budget <= 0:
         raise ValueError("budget must be a positive int")
@@ -704,7 +723,8 @@ def compress(text: str, budget: Optional[int] = None,
         text = text.replace("\r\n", "\n")
 
     ctx: Dict[str, Any] = {"budget": budget}
-    result = CompressResult(text=text, original_chars=len(text))
+    result = CompressResult(text=text, original_chars=len(text),
+                            est_tokens_in=estimate_tokens(text))
     lines: Optional[List[str]] = None
     cur_len = len(text)
 
@@ -737,18 +757,47 @@ def compress(text: str, budget: Optional[int] = None,
         result.text = "\n".join(lines)
     if had_crlf and result.text:
         result.text = result.text.replace("\n", "\r\n")
+    result.est_tokens_out = estimate_tokens(result.text)
     return result
 
 
+def compress_to_token_budget(text: str, token_budget: int,
+                             profile: str = "auto") -> CompressResult:
+    """Compress *text* until its estimated token count fits *token_budget*.
+
+    Deterministic escalation: first a plain compress with the chosen
+    profile; if still over, tight-profile passes with shrinking character
+    budgets derived from the observed chars-per-token density. Best effort
+    is returned honestly (check est_tokens_out).
+    """
+    if token_budget <= 0:
+        raise ValueError("token_budget must be a positive int")
+    res = compress(text, profile=profile)
+    if res.est_tokens_out <= token_budget:
+        return res
+    density = len(text) / max(res.est_tokens_in, 1)  # chars per token
+    best = res
+    for scale in (1.0, 0.7, 0.45):
+        char_budget = max(64, int(token_budget * density * scale))
+        attempt = compress(text, budget=char_budget, profile="tight")
+        best = attempt
+        if attempt.est_tokens_out <= token_budget:
+            break
+    return best
+
+
 def compress_stream(lines: Iterable[str],
-                    profile: str = "balanced") -> Iterator[CompressResult]:
+                    profile: str = "auto") -> Iterator[CompressResult]:
     """Stream-compress an iterable of lines (no trailing newlines), yielding
     one :class:`CompressResult` per chunk with bounded memory.
 
     Only line-local strategies apply (ansi_strip, log_dedupe with run-aware
     chunk carry, ws_normalize). JSON parsing, prefix/stack/test/diff runs and
-    budget cuts need the whole text — use compress() for those.
+    budget cuts need the whole text — use compress() for those. ``auto``
+    resolves to ``balanced`` here (chunk-local sniffing is meaningless).
     """
+    if profile == "auto":
+        profile = "balanced"
     if profile not in PROFILES:
         raise ValueError("unknown profile: {} (expected one of {})".format(
             profile, ", ".join(sorted(PROFILES))))
@@ -807,4 +856,6 @@ def _finish_stream_batch(batch: List[str], profile: str) -> CompressResult:
             result.text = "\n".join(new_lines)
             result.steps.append(Step(strategy="ws_normalize", before=len(cur),
                                      after=len(result.text), note=note))
+    result.est_tokens_in = estimate_tokens(text)
+    result.est_tokens_out = estimate_tokens(result.text)
     return result
