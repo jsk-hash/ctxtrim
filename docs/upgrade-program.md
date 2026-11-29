@@ -6,13 +6,16 @@
 
 ## 一、编制（multica 工作区：AI 变迁）
 
-| 角色 | multica agent id | runtime | 职责 |
-|---|---|---|---|
-| 调研参谋（组长） | 8e37d856-a753-4c64-98b4-787b05d3534e | zcode | 挑点/拆解/分派/守门/复盘 |
-| 策略工程师 | efde8ecc-29fc-4bfc-aa5c-c61193b058b1 | claude | 压缩策略与新功能实现 |
-| 安全工程师 | 77043e36-93ec-4c03-9382-7e5b777ce3d0 | kimi | 审计规则/redact/对抗自查 |
-| 测试官 | 0411b56e-2bce-4fe3-9ec5-0da1d7caafef | opencode | 测试补齐与质量门执行 |
-| 文档官 | a61feb95-d466-4b32-b60e-ea2286383128 | zcode | README/CHANGELOG/日志/版本 |
+| 角色 | multica agent id | runtime | model | 职责 |
+|---|---|---|---|---|
+| 调研参谋（组长） | 8e37d856-a753-4c64-98b4-787b05d3534e | zcode | glm-5.3-flash | 挑点/拆解/分派/守门/复盘 |
+| 策略工程师 | efde8ecc-29fc-4bfc-aa5c-c61193b058b1 | zcode | glm-5.3-flash | 压缩策略与新功能实现 |
+| 安全工程师 | 77043e36-93ec-4c03-9382-7e5b777ce3d0 | zcode | glm-5.3-flash | 审计规则/redact/对抗自查 |
+| 测试官 | 0411b56e-2bce-4fe3-9ec5-0da1d7caafef | zcode | glm-5.3-flash | 测试补齐与质量门执行 |
+| 文档官 | a61feb95-d466-4b32-b60e-ea2286383128 | zcode | glm-5.3-flash | README/CHANGELOG/日志/版本 |
+
+> 2026-11-30 起全部 runtime 统一为 zcode + glm-5.3-flash（用户指示）。此前 claude/kimi
+> runtime 在 Batch 4 中出现过凭据被拒，统一后不再依赖异构凭据。
 
 - Squad: `4a27ce9a-8477-4cbe-ae38-3b9926a144ff`（ctxtrim 升级特种小组）
 - Project: `819d790c-7eb2-42a6-a434-3d180b97fa52`（ctxtrim 自动升级）
