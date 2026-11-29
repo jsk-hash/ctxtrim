@@ -1,8 +1,6 @@
 # 第 1 周发布文案(全部可直接粘贴)
 
-> 生成日 2026-11-29。发布前唯一要做的:确认 PyPI 已上线(404 → 200),
-> 否则把文中 "pip install ctxtrim" 暂时替换为
-> `pip install git+https://github.com/jsk-hash/ctxtrim`。
+> 生成日 2026-11-29。**PyPI 已于同日发布并端到端验证**,文中 `pip install ctxtrim` 可直接使用。
 > 发布链接按 playbook 顺序:Show HN → r/LocalLLaMA → V2EX → 知乎/掘金 → awesome PR。
 
 ---

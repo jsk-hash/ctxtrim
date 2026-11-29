@@ -13,8 +13,8 @@
 - [x] **15 秒 GIF**:docs/demo.gif 已生成并嵌入 README(真实 CLI 输出录制)
 - [x] 仓库 topics 按调查数据高频词设置(ai-agents/mcp/claude-code/codex/token-usage 等 13 个)
 - [x] MCP server 集成:`ctxtrim serve`(tools: shrink/audit/split)+ 7 个端到端测试
-- [ ] **PyPI 发 0.1.0**:包名 `ctxtrim` 已确认可用(404=未被占用);dist 已本地构建;
-      上传需你的 PyPI 账号令牌,命令见下方"PyPI 发布步骤"
+- [x] **PyPI 0.1.0 已发布并验证**(2026-11-29):`pip install ctxtrim` 可用;
+      元数据核对 MIT/Python≥3.9/零依赖;PyPI 安装包跑通 CLI+audit+MCP+67 测试全绿
 - [ ] 一个真实场景集成示例:接到 MCP server 或 Claude Code hook 的 10 行教程(MCP 已就绪,hook 教程待写)
 - [ ] CHANGELOG.md + v0.1.0 release notes
 
