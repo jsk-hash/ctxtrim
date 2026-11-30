@@ -35,7 +35,7 @@ defines it.
 | [`format_report`](#ctxtrim.bench.format_report) | function | `ctxtrim.bench` | `ctxtrim.bench` | Render bench rows as a fixed-width text table with a header. |
 | [`generate`](#ctxtrim.completions.generate) | function | `ctxtrim.completions` | `ctxtrim.completions` | Return the completion script for `shell` (bash/zsh/fish). |
 | [`Journal`](#ctxtrim.journal.Journal) | class | `ctxtrim` | `ctxtrim.journal` | Append-only JSONL journal with a SHA-256 hash chain. |
-| [`load_config`](#ctxtrim.config.load_config) | function | `ctxtrim.config` | `ctxtrim.config` | Merge config files; returns the effective defaults dict. |
+| [`load_config`](#ctxtrim.config.load_config) | function | `ctxtrim.config` | `ctxtrim.config` | Merge the environment and config files; returns the effective defaults dict. |
 | [`load_rules`](#ctxtrim.audit.load_rules) | function | `ctxtrim.audit` | `ctxtrim.audit` | Built-in rules plus the custom ones from *files* (in order) and the auto-discovered… |
 | [`main`](#ctxtrim.bench.main) | function | `ctxtrim.bench` | `ctxtrim.bench` | CLI entry for `ctxtrim bench`; returns a process exit code. |
 | [`main`](#ctxtrim.cli.main) | function | `ctxtrim.cli` | `ctxtrim.cli` | CLI entry point; dispatch a subcommand and return its exit code. |
@@ -411,24 +411,28 @@ CLI entry for `ctxtrim completions`; returns a process exit code.
 <a id="ctxtrim.config"></a>
 ## `ctxtrim.config`
 
-ctxtrim.config — optional defaults from a JSON config file.
+ctxtrim.config — optional defaults from the environment and a JSON file.
 
-Lookup order (later wins): built-in defaults < ~/.ctxtrim.json < ./.ctxtrim.json
+Lookup order (later wins): built-in defaults < environment
+(CTXTRIM_PROFILE / CTXTRIM_BUDGET_TOKENS) < ~/.ctxtrim.json < ./.ctxtrim.json
 < CLI flags. A broken config file warns on stderr and is ignored — a bad
 config must never break a hook pipeline. Unknown keys are ignored so future
-fields don't crash old CLIs.
+fields don't crash old CLIs; an invalid environment value warns and is
+ignored the same way.
 
 ### Constants
 
 - `CONFIG_FILENAME` = `".ctxtrim.json"`
-- `KNOWN_KEYS` = `("profile", "budget", "min_severity", "fail_on", "quiet")`
+- `KNOWN_KEYS` = `("profile", "budget", "budget_tokens", "min_severity", "fail_on", "quiet")`
+- `PROFILE_NAMES` = `("safe", "balanced", "tight", "auto")`
 
 ### Functions
 
 <a id="ctxtrim.config.load_config"></a>
 #### `def load_config(start_dir: str = None, home: str = None) -> Dict[str, Any]`
 
-Merge config files; returns the effective defaults dict.
+Merge the environment and config files; returns the effective
+defaults dict.
 
 Invalid values never raise: they warn (stderr) and fall back to defaults.
 
@@ -523,7 +527,10 @@ version we support, we echo it back; otherwise we answer with our default.
 
 ### Constants
 
+- `JOURNAL_ENV` = `"CTXTRIM_JOURNAL"`
+- `JOURNAL_RESOURCE_URI` = `"ctxtrim://journal"`
 - `PROTOCOL_VERSION` = `"2024-11-05"`
+- `RULES_RESOURCE_URI` = `"ctxtrim://rules"`
 - `SERVER_INFO` = `{"name": "ctxtrim", "version": __version__}`
 - `SUPPORTED_PROTOCOL_VERSIONS` = `("2024-11-05", "2025-03-26", "2025-06-18")`
 - `TOOLS`
@@ -607,7 +614,7 @@ resolves to ``balanced`` here (chunk-local sniffing is meaningless).
 ``skip`` excludes stream-capable strategies by name (validated).
 
 <a id="ctxtrim.strategies.compress_to_token_budget"></a>
-#### `def compress_to_token_budget(text: str, token_budget: int, profile: str = "auto") -> CompressResult`
+#### `def compress_to_token_budget(text: str, token_budget: int, profile: str = "auto", keep_empty: bool = False) -> CompressResult`
 
 *Exported: `from ctxtrim import compress_to_token_budget`*
 
@@ -616,7 +623,10 @@ Compress *text* until its estimated token count fits *token_budget*.
 Deterministic escalation: first a plain compress with the chosen
 profile; if still over, tight-profile passes with shrinking character
 budgets derived from the observed chars-per-token density. Best effort
-is returned honestly (check est_tokens_out).
+is returned honestly (check est_tokens_out). keep_empty is honored on
+every pass. The escalation parameters are decided by _token_budget_plan
+— the same plan ``ctxtrim why`` replays, so an explanation always
+describes what this function produced.
 
 <a id="ctxtrim.strategies.estimate_tokens"></a>
 #### `def estimate_tokens(text: str) -> int`
