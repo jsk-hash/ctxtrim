@@ -1515,9 +1515,14 @@ class Journal:
 
 
 def _verify_records(records: List[str]) -> Dict[str, Any]:
-    """Hash-chain check over already-read JSONL lines."""
+    """Hash-chain check over already-read JSONL lines.
+
+    The result also carries ``head`` — {seq, hash} of the last record the
+    chain could verify, or None when the journal is empty or broken before
+    its first record — so callers can pin or print the chain head."""
     prev = GENESIS
     count = 0
+    head: Optional[Dict[str, Any]] = None
     for line in records:
         line = line.strip()
         if not line:
@@ -1526,18 +1531,21 @@ def _verify_records(records: List[str]) -> Dict[str, Any]:
             rec = json.loads(line)
         except ValueError:
             return {"ok": False, "records": count + 1, "broken_at": None,
-                    "reason": "not valid JSON"}
+                    "reason": "not valid JSON", "head": head}
         count += 1
         claimed = rec.pop("hash", None)
         expected = _entry_hash(rec, prev)
         if claimed != expected:
             return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "hash mismatch (record edited)"}
+                    "reason": "hash mismatch (record edited)", "head": head}
         if rec.get("prev_hash") != prev:
             return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "prev_hash mismatch (record inserted/removed)"}
+                    "reason": "prev_hash mismatch (record inserted/removed)",
+                    "head": head}
         prev = claimed
-    return {"ok": True, "records": count, "broken_at": None, "reason": ""}
+        head = {"seq": rec.get("seq", count), "hash": claimed}
+    return {"ok": True, "records": count, "broken_at": None, "reason": "",
+            "head": head}
 
 
 def verify(path: str) -> Dict[str, Any]:
@@ -2232,11 +2240,12 @@ import codecs
 import difflib
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
@@ -2280,16 +2289,69 @@ def _utf8_safe_output() -> None:
     """Windows consoles default to legacy codepages (cp936, cp1252…) and any
     non-ASCII finding (bidi chars, CJK hints) would raise UnicodeEncodeError.
     Piped output switches to UTF-8 (the lingua franca of pipes); TTY output
-    keeps the console encoding but never crashes."""
+    keeps the console encoding but never crashes.
+
+    stdout is also switched to byte-exact newlines (``newline="\\n"``).
+    Windows text mode translates every ``\\n`` written into ``\\r\\n``, so LF
+    input came out CRLF and CRLF input came out as ``\\r\\r\\n``. With the
+    translation off, the bytes written are the bytes on the pipe — LF in,
+    LF out; CRLF in, CRLF out — on every platform. stderr keeps the
+    platform's text-mode behaviour (it carries commentary, not content)."""
     for stream in (sys.stdout, sys.stderr):
+        exact = {"newline": "\n"} if stream is sys.stdout else {}
         try:
             enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
             if not stream.isatty() and enc not in ("utf8", "utf8mb4"):
-                stream.reconfigure(encoding="utf-8", errors="replace")
+                stream.reconfigure(encoding="utf-8", errors="replace", **exact)
             elif enc not in ("utf8", "utf8mb4"):
-                stream.reconfigure(errors="replace")
+                stream.reconfigure(errors="replace", **exact)
+            elif exact:
+                stream.reconfigure(**exact)
         except (AttributeError, ValueError, OSError):
             pass  # replaced/hybrid streams (e.g. in tests) stay untouched
+
+
+_stdout_gone = False
+
+
+def _write_stdout(text: str) -> bool:
+    """Write *text* to stdout byte-exactly: nothing is translated (stdout
+    runs with newline="\\n", see _utf8_safe_output) and no newline is
+    appended, so an untouched file comes out identical to its own bytes and
+    the pipe's sha256 equals the report's output_sha256.
+
+    Returns False once the reader has gone away (``ctxtrim … | head``): the
+    rest of the command (file writes, journal record) still runs, quietly."""
+    global _stdout_gone
+    if _stdout_gone or sys.stdout is None:
+        return False  # stdout closed at startup: nothing to write (as print)
+    try:
+        sys.stdout.write(text)
+    except BrokenPipeError:
+        _stdout_gone = True
+        _point_stdout_at_devnull()
+        return False
+    return True
+
+
+def _print_line(line: str, nl: str = "\n") -> None:
+    """One stdout line (a report, a marker) through the byte-exact path."""
+    _write_stdout(line + nl)
+
+
+def _point_stdout_at_devnull() -> None:
+    """After a broken pipe, send stdout's file descriptor to os.devnull so
+    later writes and the interpreter's exit flush cannot fail. A replaced
+    stdout (StringIO in tests) has no fileno and is left alone."""
+    try:
+        fd = sys.stdout.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fd)
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        pass
 
 
 def _sha256(data: str) -> str:
@@ -2365,7 +2427,17 @@ def _read_input(args: argparse.Namespace) -> Optional[str]:
     except (AttributeError, ValueError):  # closed/replaced stdin
         tty = True
     if not tty:
-        return _read_stdin()
+        text = _read_stdin(encoding)
+        if text == "":
+            # auto-detected pipe that turned out empty is almost certainly a
+            # forgotten input (e.g. an earlier command in the pipeline failed);
+            # fail loudly instead of silently "succeeding" on nothing. An
+            # explicit --stdin stays valid on empty input.
+            print("error: no input: auto-detected stdin pipe was empty — "
+                  "provide a PATH, '-' for stdin, or pipe text on stdin",
+                  file=sys.stderr)
+            return None
+        return text
     print("error: provide a PATH, '-' for stdin, or pipe text on stdin",
           file=sys.stderr)
     return None
@@ -2373,21 +2445,25 @@ def _read_input(args: argparse.Namespace) -> Optional[str]:
 
 def _print_preview(text: str, limit: int) -> None:
     """Show the first *limit* and the last *limit* lines — the tail is
-    where errors live."""
-    lines = text.splitlines()
+    where errors live. Lines keep their original line endings (CRLF input
+    stays CRLF) and ctxtrim's own marker line follows the last line's
+    ending; nothing else is added or removed."""
+    lines = text.splitlines(keepends=True)
     total = len(lines)
+    nl = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
     if total <= limit * 2 + 2:
-        for ln in lines:
-            print(ln)
-        print("[ctxtrim preview: all {} lines shown — full text hashed below]".format(
-            total))
+        _write_stdout("".join(lines))
+        if lines and not lines[-1].endswith("\n"):
+            _write_stdout(nl)
+        _print_line("[ctxtrim preview: all {} lines shown — full text hashed "
+                    "below]".format(total), nl)
         return
-    for ln in lines[:limit]:
-        print(ln)
-    print("[ctxtrim preview: {} of {} lines (first {} + last {}) — "
-          "full text hashed below]".format(limit * 2, total, limit, limit))
-    for ln in lines[-limit:]:
-        print(ln)
+    _write_stdout("".join(lines[:limit]))
+    _print_line("[ctxtrim preview: {} of {} lines (first {} + last {}) — "
+                "full text hashed below]".format(limit * 2, total, limit, limit), nl)
+    _write_stdout("".join(lines[-limit:]))
+    if not lines[-1].endswith("\n"):
+        _write_stdout(nl)
 
 
 def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None:
@@ -2615,7 +2691,7 @@ def _shrink_dir(args: argparse.Namespace) -> int:
         }
         if encoding:
             report["encoding"] = encoding
-        print(_dump_json(report, getattr(args, "compact", False)))
+        _print_line(_dump_json(report, getattr(args, "compact", False)))
         return 0
     if not rows:
         print("no matching files under {} (hint: --ext log,txt,json)".format(root))
@@ -2734,7 +2810,7 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     if args.digest_only:
         card = _digest_card(text)
         if args.json:
-            print(_dump_json(card, args.compact))
+            _print_line(_dump_json(card, args.compact))
         else:
             _print_digest_card(card)
         return 0
@@ -2798,7 +2874,7 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
             report["encoding"] = encoding
         if skip:
             report["skipped"] = list(skip)
-        print(_dump_json(report, args.compact))
+        _print_line(_dump_json(report, args.compact))
     else:
         if args.stats_only:
             print(res.summary())
@@ -2810,7 +2886,7 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
         extra: Dict[str, Any] = {"path": label, "ratio": round(res.ratio, 4)}
         if args.wrap is not None:
             extra["body_sha256"] = _sha256(res.text)
-        Journal(args.journal).append(
+        rec = Journal(args.journal).append(
             kind="shrink",
             params={"profile": args.profile, "budget": args.budget,
                     "budget_tokens": getattr(args, "budget_tokens", None)},
@@ -2824,16 +2900,18 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
                 "{}: {}->{} ({})".format(s.strategy, s.before, s.after, s.note)
                 for s in res.steps)), file=sys.stderr)
         if args.journal:
-            print("journal: appended -> {}".format(args.journal), file=sys.stderr)
+            # the new chain head: pin it with `verify --expect-head`
+            print("journal: appended -> {} (head {}/{})".format(
+                args.journal, rec["seq"], rec["hash"]), file=sys.stderr)
     return 0
 
 
 def _print_shrink_text(text: str, args: argparse.Namespace) -> None:
     if args.preview is not None:
         _print_preview(text, args.preview)
-        print("output sha256: {}".format(_sha256(text)))
+        _print_line("output sha256: {}".format(_sha256(text)))
     else:
-        print(text)
+        _write_stdout(text)  # byte-exact: no appended newline, no translation
 
 
 def _wrap_untrusted(text: str, label: str) -> str:
@@ -2857,6 +2935,35 @@ def _wrap_untrusted(text: str, label: str) -> str:
     return out + end + "\n"
 
 
+def _stream_line(raw: str, crlf: Dict[str, bool]) -> str:
+    """Stream-mode line normalizer: the first line decides the output line
+    ending (CRLF in, CRLF out — the same rule compress() applies to a whole
+    text); the line's body comes back without its ending."""
+    if not crlf["started"]:
+        crlf["started"] = True
+        crlf["use"] = raw.endswith("\r\n")
+    return raw.rstrip("\r\n")
+
+
+def _raw_stdin_lines() -> Iterator[str]:
+    """stdin lines with their endings untranslated. The real stdin is read
+    through a second view of its byte buffer that keeps the same codec and
+    error handler (decoding behaves exactly as before, only the line endings
+    survive); a replaced stdin without a byte buffer is read as is."""
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is None:
+        for ln in sys.stdin:
+            yield ln
+        return
+    view = io.TextIOWrapper(buf, encoding=sys.stdin.encoding or "utf-8",
+                            errors=sys.stdin.errors or "replace", newline="")
+    try:
+        for ln in view:
+            yield ln
+    finally:
+        view.detach()  # leave the process's own stdin buffer open
+
+
 def _stream_shrink(args: argparse.Namespace) -> int:
     """Bounded-memory mode: line-local strategies only (documented limit)."""
     if args.compact and not args.json:
@@ -2872,15 +2979,19 @@ def _stream_shrink(args: argparse.Namespace) -> int:
         print("error: --stream writes chunks as they stream; combine it with "
               "-o/--in-place (add them without --stream instead)", file=sys.stderr)
         return 3
+    crlf = {"started": False, "use": False}
     if args.path and args.path != "-":
         def lines_iter():
-            with open(args.path, "r", encoding="utf-8", errors="replace") as fh:
+            # newline="" exposes the real line endings so CRLF input goes back
+            # out as CRLF; the UTF-8/replace decoding is unchanged
+            with open(args.path, "r", encoding="utf-8", errors="replace",
+                      newline="") as fh:
                 for ln in fh:
-                    yield ln.rstrip("\n").rstrip("\r")
+                    yield _stream_line(ln, crlf)
     else:
         def lines_iter():
-            for ln in sys.stdin:
-                yield ln.rstrip("\n").rstrip("\r")
+            for ln in _raw_stdin_lines():
+                yield _stream_line(ln, crlf)
     saved_total = 0
     orig_total = 0
     steps_total = 0
@@ -2888,7 +2999,7 @@ def _stream_shrink(args: argparse.Namespace) -> int:
     for chunk in compress_stream(lines_iter(), profile=args.profile,
                                  skip=args.skip_names):
         if args.json:
-            print(json.dumps({
+            _print_line(json.dumps({
                 "original_chars": chunk.original_chars,
                 "final_chars": chunk.final_chars,
                 "ratio": round(chunk.ratio, 4),
@@ -2897,9 +3008,13 @@ def _stream_shrink(args: argparse.Namespace) -> int:
             }, ensure_ascii=False,
                 separators=(",", ":") if args.compact else None))
         elif args.stats_only:
-            print(chunk.summary())
+            _print_line(chunk.summary())
         else:
-            sys.stdout.write(chunk.text + "\n")
+            body = chunk.text + "\n"
+            if crlf["use"]:
+                body = body.replace("\n", "\r\n")
+            if not _write_stdout(body):
+                break  # reader gone: stop streaming, finish quietly
         orig_total += chunk.original_chars
         saved_total += chunk.original_chars - chunk.final_chars
         steps_total += len(chunk.steps)
@@ -3063,7 +3178,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         if code:
             return code
     elif args.sarif:
-        print(_dump_json(_sarif_report(args, text, findings, suppressed),
+        _print_line(_dump_json(_sarif_report(args, text, findings, suppressed),
                          args.compact))
     elif args.json:
         report: Dict[str, Any] = {
@@ -3076,7 +3191,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         encoding = _encoding_arg(args)
         if encoding:
             report["encoding"] = encoding
-        print(_dump_json(report, args.compact))
+        _print_line(_dump_json(report, args.compact))
     else:
         print("ctxtrim audit: risk score {}/100 ({})".format(score, label))
         if not findings:
@@ -3138,7 +3253,7 @@ def _cmd_why(args: argparse.Namespace) -> int:
             report["skipped"] = list(skip)
         if encoding:
             report["encoding"] = encoding
-        print(_dump_json(report, args.compact))
+        _print_line(_dump_json(report, args.compact))
         return 0
     if args.all:
         scope = ("all strategies, each judged independently against the "
@@ -3203,9 +3318,9 @@ def _cmd_redact(args: argparse.Namespace) -> int:
         encoding = _encoding_arg(args)
         if encoding:
             report["encoding"] = encoding
-        print(_dump_json(report, args.compact))
+        _print_line(_dump_json(report, args.compact))
     else:
-        print(out)
+        _write_stdout(out)  # byte-exact: no appended newline, no translation
         if not args.quiet:
             print("---", file=sys.stderr)
             print("ctxtrim redact: {} credential-shaped literal(s) replaced by "
@@ -3222,7 +3337,7 @@ def _cmd_rules(args: argparse.Namespace) -> int:
         return 2
     table = rules_table()
     if args.json:
-        print(_dump_json({"ctxtrim_version": __version__, "rules": table},
+        _print_line(_dump_json({"ctxtrim_version": __version__, "rules": table},
                          args.compact))
         return 0
     print("{:<24}{:<10}{}".format("rule", "severity", "hint"))
@@ -3235,30 +3350,79 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
+_EXPECT_HEAD_RE = re.compile(r"^(\d{1,12})/([0-9a-fA-F]{64})$")
+
+_HEAD_MISMATCH = "head mismatch (链头不符)"
+
+
+def _head_text(head: Optional[Dict[str, Any]]) -> str:
+    """``SEQ/HASH`` form of a chain head, ready to paste into --expect-head."""
+    if head is None:
+        return "none (chain broken)"
+    return "{}/{}".format(head["seq"], head["hash"])
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
+    expected: Optional[Dict[str, Any]] = None
+    if args.expect_head is not None:
+        # the hash chain alone cannot see records deleted from the tail: a
+        # shorter chain is still a valid one. A head pinned elsewhere can.
+        m = _EXPECT_HEAD_RE.match(args.expect_head.strip())
+        if not m:
+            print("error: --expect-head must be SEQ/HASH — the record number "
+                  "and the 64-hex head hash that verify prints, e.g. "
+                  "--expect-head 7/{}; got {!r}".format(
+                      "0" * 64, args.expect_head), file=sys.stderr)
+            return 3
+        expected = {"seq": int(m.group(1)), "hash": m.group(2).lower()}
     res = verify(args.path)
+    out: Dict[str, Any] = dict(res)
+    code = 0 if res["ok"] else 2
+    mismatch = ""
+    if expected is not None:
+        head = res["head"]
+        # the pinned head only matches an intact chain that ends exactly there
+        head_ok = head is not None and head["hash"] == expected["hash"] \
+            and str(head["seq"]) == str(expected["seq"])
+        out["chain_ok"] = res["ok"]
+        out["expected_head"] = expected
+        if not head_ok:
+            mismatch = ("{}: expected {}/{}, got {} — the journal does not "
+                        "end at the pinned head (records removed from the "
+                        "tail, or a different journal)".format(
+                            _HEAD_MISMATCH, expected["seq"], expected["hash"],
+                            _head_text(head)))
+            out["reason"] = mismatch if res["ok"] else \
+                "{}; {}".format(res["reason"], mismatch)
+            out["ok"] = False
+            code = 2
     if args.json:
-        out: Any = dict(res)
         if args.stats:
             try:
                 out["stats"] = journal_stats(args.path)
             except (OSError, ValueError):
                 pass
-        print(json.dumps(out, indent=2))
-    else:
-        state = "OK" if res["ok"] else "TAMPERED"
-        print("journal {}: {} record(s){}".format(
-            state, res["records"],
-            "" if res["ok"] else " — broken at seq {} ({})".format(
-                res["broken_at"], res["reason"])))
-        if args.stats and res["ok"]:
-            st = journal_stats(args.path)
-            kinds = ", ".join("{} x{}".format(k, v)
-                              for k, v in sorted(st["kinds"].items()))
-            print("kinds: {} | span: {} .. {} (seq {}-{})".format(
-                kinds or "-", st["first_ts"] or "-", st["last_ts"] or "-",
-                st["first_seq"], st["last_seq"]))
-    return 0 if res["ok"] else 2
+        _print_line(_dump_json(out))
+        return code
+    state = "OK" if out["ok"] else "TAMPERED"
+    line = "journal {}: {} record(s)".format(state, res["records"])
+    if not res["ok"]:
+        line += " — broken at seq {} ({})".format(res["broken_at"], res["reason"])
+    if mismatch:
+        line += ("; " if not res["ok"] else " — ") + mismatch
+    elif res["ok"]:
+        line += " | head {}".format(_head_text(res["head"]))
+        if expected is not None:
+            line += " (matches --expect-head)"
+    print(line)
+    if args.stats and res["ok"]:
+        st = journal_stats(args.path)
+        kinds = ", ".join("{} x{}".format(k, v)
+                          for k, v in sorted(st["kinds"].items()))
+        print("kinds: {} | span: {} .. {} (seq {}-{})".format(
+            kinds or "-", st["first_ts"] or "-", st["last_ts"] or "-",
+            st["first_seq"], st["last_seq"]))
+    return code
 
 
 def _cmd_split(args: argparse.Namespace) -> int:
@@ -3266,12 +3430,21 @@ def _cmd_split(args: argparse.Namespace) -> int:
     if not names:
         print("error: --names must be a comma-separated list", file=sys.stderr)
         return 3
+    if len(names) > len(args.need):
+        # names and --need files pair up by position: extra names would get
+        # no budget and vanish from the report without a word
+        print("error: --names lists {} name(s) but only {} --need file(s) "
+              "were given; extra name(s): {} — add one --need per name, or "
+              "remove them".format(len(names), len(args.need),
+                                   ", ".join(names[len(args.need):])),
+              file=sys.stderr)
+        return 3
     needs: List[int] = []
     for p in args.need:
         needs.append(len(_read(p)))
     out: Any = allocate_pairs(names, needs, args.total)
     if args.json:
-        print(json.dumps(out, indent=2))
+        _print_line(json.dumps(out, indent=2))
     else:
         for k, v in out.items():
             print("{}\t{}".format(k, v))
@@ -3291,7 +3464,7 @@ def _cmd_completions(args: argparse.Namespace) -> int:
         print("error: shell must be one of {}".format(", ".join(SHELLS)),
               file=sys.stderr)
         return 3
-    print(generate(args.shell, prog="ctxtrim"))
+    _write_stdout(generate(args.shell, prog="ctxtrim"))  # already newline-terminated
     return 0
 
 
@@ -3540,6 +3713,11 @@ def build_parser() -> argparse.ArgumentParser:
     vp.add_argument("--json", action="store_true")
     vp.add_argument("--stats", action="store_true",
                     help="also show kind histogram and time span")
+    vp.add_argument("--expect-head", default=None, metavar="SEQ/HASH",
+                    help="pin the chain head: exit 2 unless the last record "
+                         "is seq SEQ with hash HASH (the head verify prints) "
+                         "— detects records deleted from the tail, which "
+                         "the hash chain alone cannot see")
     vp.set_defaults(func=_cmd_verify)
 
     tup = sub.add_parser("rules", help="list all audit rules (id, severity, hint)")

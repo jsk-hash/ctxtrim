@@ -83,9 +83,14 @@ class Journal:
 
 
 def _verify_records(records: List[str]) -> Dict[str, Any]:
-    """Hash-chain check over already-read JSONL lines."""
+    """Hash-chain check over already-read JSONL lines.
+
+    The result also carries ``head`` — {seq, hash} of the last record the
+    chain could verify, or None when the journal is empty or broken before
+    its first record — so callers can pin or print the chain head."""
     prev = GENESIS
     count = 0
+    head: Optional[Dict[str, Any]] = None
     for line in records:
         line = line.strip()
         if not line:
@@ -94,18 +99,21 @@ def _verify_records(records: List[str]) -> Dict[str, Any]:
             rec = json.loads(line)
         except ValueError:
             return {"ok": False, "records": count + 1, "broken_at": None,
-                    "reason": "not valid JSON"}
+                    "reason": "not valid JSON", "head": head}
         count += 1
         claimed = rec.pop("hash", None)
         expected = _entry_hash(rec, prev)
         if claimed != expected:
             return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "hash mismatch (record edited)"}
+                    "reason": "hash mismatch (record edited)", "head": head}
         if rec.get("prev_hash") != prev:
             return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "prev_hash mismatch (record inserted/removed)"}
+                    "reason": "prev_hash mismatch (record inserted/removed)",
+                    "head": head}
         prev = claimed
-    return {"ok": True, "records": count, "broken_at": None, "reason": ""}
+        head = {"seq": rec.get("seq", count), "hash": claimed}
+    return {"ok": True, "records": count, "broken_at": None, "reason": "",
+            "head": head}
 
 
 def verify(path: str) -> Dict[str, Any]:
