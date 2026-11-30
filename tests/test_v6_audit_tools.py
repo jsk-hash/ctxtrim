@@ -121,10 +121,13 @@ class TestWhyMatchesShrink(unittest.TestCase):
         return [(s.strategy, s.before, s.after) for s in res.steps]
 
     def test_why_triggered_entries_equal_shrink_steps(self):
-        p = run_cli(["why", "--stdin", "--profile", "balanced", "--json"],
-                    self.CORPUS)
-        self.assertEqual(p.returncode, 0)
-        report = json.loads(p.stdout)
+        # in-process run so stdin reaches the CLI byte-exact: a text-mode
+        # subprocess pipe turns the LF fixture into CRLF on Windows, and
+        # sizes are reported in the input's own line-ending basis
+        code, out = run_main(["why", "--stdin", "--profile", "balanced", "--json"],
+                             self.CORPUS)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
         self.assertEqual(report["mode"], "pipeline")
         got = [(e["strategy"], e["before"], e["after"])
                for e in report["strategies"] if e["triggered"]]
@@ -261,7 +264,8 @@ class TestRulesCommand(unittest.TestCase):
 
     def test_table_shape_and_order(self):
         table = rules_table()
-        self.assertEqual(len(table), 12)
+        # 12 original rules + batch 5's private-key-block and high-entropy-secret
+        self.assertEqual(len(table), 14)
         ids = [r["id"] for r in table]
         self.assertEqual(len(ids), len(set(ids)))
         for r in table:
@@ -272,7 +276,7 @@ class TestRulesCommand(unittest.TestCase):
         p = run_cli(["rules"])
         self.assertEqual(p.returncode, 0)
         self.assertIn("instruction-override", p.stdout)
-        self.assertIn("12 rule(s)", p.stdout)
+        self.assertIn("14 rule(s)", p.stdout)
 
     def test_cli_rules_json(self):
         p = run_cli(["rules", "--json"])
@@ -329,7 +333,7 @@ class TestSarif(unittest.TestCase):
         run = report["runs"][0]
         driver = run["tool"]["driver"]
         self.assertEqual(driver["name"], "ctxtrim")
-        self.assertEqual(len(driver["rules"]), 12)
+        self.assertEqual(len(driver["rules"]), 14)  # every rule, built-in
         for r in driver["rules"]:
             self.assertTrue(r["id"].startswith("ctxtrim/"))
         rule_ids = [r["id"] for r in driver["rules"]]

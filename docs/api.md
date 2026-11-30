@@ -28,6 +28,7 @@ defines it.
 | [`compress_stream`](#ctxtrim.strategies.compress_stream) | function | `ctxtrim` | `ctxtrim.strategies` | Stream-compress an iterable of lines (no trailing newlines), yielding one :class:`CompressResult`… |
 | [`compress_to_token_budget`](#ctxtrim.strategies.compress_to_token_budget) | function | `ctxtrim` | `ctxtrim.strategies` | Compress *text* until its estimated token count fits *token_budget*. |
 | [`CompressResult`](#ctxtrim.strategies.CompressResult) | dataclass | `ctxtrim` | `ctxtrim.strategies` | Result of a compress() run. |
+| [`entropy_bits`](#ctxtrim.audit.entropy_bits) | function | `ctxtrim.audit` | `ctxtrim.audit` | Shannon entropy of *token* in bits per character (display and analysis only — the rule's verdict is… |
 | [`estimate_tokens`](#ctxtrim.strategies.estimate_tokens) | function | `ctxtrim` | `ctxtrim.strategies` | Estimate model-token count for *text* without any tokenizer library. |
 | [`explain_strategies`](#ctxtrim.strategies.explain_strategies) | function | `ctxtrim.strategies` | `ctxtrim.strategies` | Explain what each strategy does to *text*. |
 | [`Finding`](#ctxtrim.audit.Finding) | dataclass | `ctxtrim` | `ctxtrim.audit` | One audit rule hit: the rule id, its severity, how many lines matched, up to five 1-based line… |
@@ -35,6 +36,7 @@ defines it.
 | [`generate`](#ctxtrim.completions.generate) | function | `ctxtrim.completions` | `ctxtrim.completions` | Return the completion script for `shell` (bash/zsh/fish). |
 | [`Journal`](#ctxtrim.journal.Journal) | class | `ctxtrim` | `ctxtrim.journal` | Append-only JSONL journal with a SHA-256 hash chain. |
 | [`load_config`](#ctxtrim.config.load_config) | function | `ctxtrim.config` | `ctxtrim.config` | Merge config files; returns the effective defaults dict. |
+| [`load_rules`](#ctxtrim.audit.load_rules) | function | `ctxtrim.audit` | `ctxtrim.audit` | Built-in rules plus the custom ones from *files* (in order) and the auto-discovered… |
 | [`main`](#ctxtrim.bench.main) | function | `ctxtrim.bench` | `ctxtrim.bench` | CLI entry for `ctxtrim bench`; returns a process exit code. |
 | [`main`](#ctxtrim.cli.main) | function | `ctxtrim.cli` | `ctxtrim.cli` | CLI entry point; dispatch a subcommand and return its exit code. |
 | [`main`](#ctxtrim.completions.main) | function | `ctxtrim.completions` | `ctxtrim.completions` | CLI entry for `ctxtrim completions`; returns a process exit code. |
@@ -45,7 +47,8 @@ defines it.
 | [`risk_label`](#ctxtrim.audit.risk_label) | function | `ctxtrim` | `ctxtrim.audit` | Human-readable banding of a risk score (deterministic): clean (0) / low (1-29) / elevated (30-59) /… |
 | [`risk_score`](#ctxtrim.audit.risk_score) | function | `ctxtrim` | `ctxtrim.audit` | 0-100 heuristic risk score. Deterministic; not a guarantee. |
 | [`rule_patterns`](#ctxtrim.audit.rule_patterns) | function | `ctxtrim.audit` | `ctxtrim.audit` | (rule id, regex source) pairs in canonical order — used by `audit --explain` to show the exact… |
-| [`rules_table`](#ctxtrim.audit.rules_table) | function | `ctxtrim.audit` | `ctxtrim.audit` | Every audit rule as {id, severity, hint}, in _RULES canonical order — the shared data source for… |
+| [`rules_table`](#ctxtrim.audit.rules_table) | function | `ctxtrim.audit` | `ctxtrim.audit` | Every rule as {id, severity, hint}, in canonical order — the shared data source for `ctxtrim rules`… |
+| [`Ruleset`](#ctxtrim.audit.Ruleset) | dataclass | `ctxtrim.audit` | `ctxtrim.audit` | The rules an audit runs with: the built-in ones first, then the custom ones in load order (home… |
 | [`run_benchmark`](#ctxtrim.bench.run_benchmark) | function | `ctxtrim.bench` | `ctxtrim.bench` | Return per-workload measurement rows (no printing). |
 | [`run_check`](#ctxtrim.bench.run_check) | function | `ctxtrim.bench` | `ctxtrim.bench` | CI gate: every floored workload must clear its compression floor. |
 | [`sanitize_text`](#ctxtrim.strategies.sanitize_text) | function | `ctxtrim.strategies` | `ctxtrim.strategies` | Strip ANSI escape sequences; drop all C0 control characters (except tab) and DEL; replace… |
@@ -80,7 +83,8 @@ No public functions, classes or constants.
 ctxtrim.audit — heuristic scan of untrusted text before it enters an
 agent context: prompt-injection phrasing, hidden Unicode, exfiltration
 commands, credential-shaped strings, spoofed system tags, jailbreak
-personas, tool-call spoofing, cloud-metadata endpoints.
+personas, tool-call spoofing, cloud-metadata endpoints, private-key
+material and high-entropy secrets.
 
 These are *heuristics* to draw human attention, not a security guarantee —
 documented as such. Pure pattern matching, no network, fully deterministic.
@@ -89,14 +93,24 @@ Lines carrying an inline ``ctxtrim:ignore`` (optionally ``ctxtrim:ignore[rule]``
 are excluded from findings; the number of suppressed hits is reported
 separately so suppression is never silent.
 
+Custom rules (``audit --rules FILE`` and the user's own
+``~/.ctxtrim-rules.json``) can only *add* rules. A file that redefines a
+built-in id, carries a regex outside the complexity budget (ReDoS), or is
+malformed in any way is rejected as a whole with a warning — never loaded
+partially, never fatal. The current directory is deliberately not searched
+for a rules file: a cloned repository must not get to choose which regexes
+run when its content is audited (see :func:`load_rules`).
+
 ### Constants
 
+- `RULES_FILENAME` = `".ctxtrim-rules.json"`
+- `Rule` = `Tuple[str, str, Any, str]`
 - `SEVERITIES` = `("low", "medium", "high")`
 
 ### Functions
 
 <a id="ctxtrim.audit.all_hit_lines"></a>
-#### `def all_hit_lines(text: str, rule_id: str) -> List[int]`
+#### `def all_hit_lines(text: str, rule_id: str, rules: Optional[Sequence[Rule]] = None) -> List[int]`
 
 Every 1-based line number where *rule_id* matches — unlike
 Finding.lines (capped at 5), this rescans the full text and honors
@@ -109,18 +123,58 @@ ctxtrim:ignore suppression exactly like audit_detailed().
 
 Scan *text* and return findings sorted by severity (worst first).
 
-Lines carrying ``ctxtrim:ignore`` are excluded; use audit_detailed() to
-also learn how many hits were suppressed.
+Runs the built-in rules only (library calls never read a rules file on
+their own); use audit_detailed() with ``load_rules(...).rules`` for
+custom rules. Lines carrying ``ctxtrim:ignore`` are excluded; use
+audit_detailed() to also learn how many hits were suppressed.
 
 <a id="ctxtrim.audit.audit_detailed"></a>
-#### `def audit_detailed(text: str, min_severity: str = "low") -> Tuple[List[Finding], int]`
+#### `def audit_detailed(text: str, min_severity: str = "low", rules: Optional[Sequence[Rule]] = None) -> Tuple[List[Finding], int]`
 
 *Exported: `from ctxtrim import audit_detailed`*
 
 Scan *text*; return (findings sorted worst-first, suppressed_hit_count).
 
 Findings carry the TOTAL number of matching lines (no cap); ``lines``
-lists the first five for display.
+lists the first five for display. ``rules`` defaults to the built-in
+rules; pass ``load_rules(...).rules`` to add custom ones.
+
+<a id="ctxtrim.audit.entropy_bits"></a>
+#### `def entropy_bits(token: str) -> float`
+
+Shannon entropy of *token* in bits per character (display and
+analysis only — the rule's verdict is the integer-exact one above).
+
+<a id="ctxtrim.audit.load_rules"></a>
+#### `def load_rules(files: Sequence[str] = (), home: Optional[str] = None) -> Ruleset`
+
+Built-in rules plus the custom ones from *files* (in order) and the
+auto-discovered ``~/.ctxtrim-rules.json`` (in *home*, default: the
+current user's home directory).
+
+Rules file format (only ``flags`` is optional)::
+
+```text
+    {"rules": [
+        {"id": "internal-endpoint", "severity": "high",
+         "pattern": "https?://[a-z0-9.-]*\\.internal\\b",
+         "hint": "Points at an internal host", "flags": "i"}]}
+```
+
+Guarantees:
+
+* Additive only — a custom id may not be a built-in id. A later file
+replaces an earlier *custom* rule with the same id (``--rules`` beats
+the home file), never a built-in one.
+* A file is validated as a whole. Any problem — not UTF-8 or JSON, an
+unknown key, a bad id, an invalid regex, a regex outside the
+complexity budget, a pattern that matches the empty string — rejects
+the entire file with a warning and the audit runs without it. Nothing
+is fatal and nothing is loaded partially.
+* Only the home directory is searched automatically, never the current
+directory: a repository whose content you audit must not get to pick
+the regexes that run on it. Project rules are an explicit opt-in
+(``--rules ./.ctxtrim-rules.json``).
 
 <a id="ctxtrim.audit.redact"></a>
 #### `def redact(text: str) -> Tuple[str, int]`
@@ -161,16 +215,17 @@ clean (0) / low (1-29) / elevated (30-59) / high (60+).
 0-100 heuristic risk score. Deterministic; not a guarantee.
 
 <a id="ctxtrim.audit.rule_patterns"></a>
-#### `def rule_patterns() -> List[Tuple[str, str]]`
+#### `def rule_patterns(rules: Optional[Sequence[Rule]] = None) -> List[Tuple[str, str]]`
 
 (rule id, regex source) pairs in canonical order — used by
 `audit --explain` to show the exact pattern behind a finding.
 
 <a id="ctxtrim.audit.rules_table"></a>
-#### `def rules_table() -> List[Dict[str, Any]]`
+#### `def rules_table(rules: Optional[Sequence[Rule]] = None) -> List[Dict[str, Any]]`
 
-Every audit rule as {id, severity, hint}, in _RULES canonical order —
-the shared data source for `ctxtrim rules` and the SARIF rules array.
+Every rule as {id, severity, hint}, in canonical order — the shared
+data source for `ctxtrim rules` and the SARIF rules array. ``rules``
+defaults to the built-in rules.
 
 ### Classes
 
@@ -194,6 +249,27 @@ matched, up to five 1-based line numbers, and the human hint.
 ##### `as_dict() -> Dict[str, Any]`
 
 Return a JSON-serializable view of this finding.
+
+<a id="ctxtrim.audit.Ruleset"></a>
+#### `class Ruleset`
+
+The rules an audit runs with: the built-in ones first, then the custom
+ones in load order (home file, then each --rules file). ``sources`` maps
+a custom rule id to the file it came from; ``warnings`` holds one line
+per rejected file.
+
+| Field | Type | Default |
+|---|---|---|
+| `rules` | `List[Rule]` | — |
+| `sources` | `Dict[str, str]` | — |
+| `warnings` | `List[str]` | — |
+
+<a id="ctxtrim.audit.Ruleset.custom_ids"></a>
+##### `custom_ids -> List[str]`
+
+*property*
+
+Ids of the custom rules, in order.
 
 <a id="ctxtrim.bench"></a>
 ## `ctxtrim.bench`
@@ -365,6 +441,13 @@ Each record is a JSON line whose `hash` covers the record plus the previous
 record's hash (blockchain-style chain). Anyone can later re-verify that no
 record was silently edited or removed, with stdlib only.
 
+Honest limit — the tail: the chain proves every *present* record links back
+to the genesis, so an edit or an insertion anywhere is caught; deleting the
+last records, though, leaves a shorter and perfectly valid chain. Pin the
+head somewhere else and check it with ``verify --expect-head SEQ/HASH``:
+every verification reports the chain ``head`` (``{"seq", "hash"}`` of the
+last record; the genesis, seq 0, for an empty journal).
+
 ### Constants
 
 - `GENESIS` = `"0" * 64`
@@ -377,7 +460,8 @@ record was silently edited or removed, with stdlib only.
 *Exported: `from ctxtrim import stats`*
 
 Summarize a journal without checking it: record count, per-kind
-histogram, first/last timestamps, seq range.
+histogram, first/last timestamps, seq range. Raises ValueError when a
+line is not JSON or a record is not a JSON object.
 
 <a id="ctxtrim.journal.verify"></a>
 #### `def verify(path: str) -> Dict[str, Any]`
@@ -387,7 +471,8 @@ histogram, first/last timestamps, seq range.
 Walk the journal and check the hash chain end-to-end.
 
 Returns {"ok": bool, "records": int, "broken_at": seq or None,
-"reason": str or ""}.
+"reason": str, "head": {"seq", "hash"} — the pinned point for
+``verify --expect-head`` (None when the chain is broken)}.
 
 <a id="ctxtrim.journal.verify_text"></a>
 #### `def verify_text(content: str) -> Dict[str, Any]`
@@ -416,6 +501,9 @@ recomputed lazily from the existing file on the first append.
 ##### `append(kind: str, params: Optional[Dict[str, Any]] = None, input_sha256: str = "", output_sha256: str = "", extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]`
 
 Append one hash-chained journal entry and return it.
+
+The returned record's ``seq`` and ``hash`` are the new chain head —
+the value to pin with ``verify --expect-head``.
 
 <a id="ctxtrim.mcp_server"></a>
 ## `ctxtrim.mcp_server`
@@ -446,6 +534,12 @@ version we support, we echo it back; otherwise we answer with our default.
 #### `def serve(stdin: Optional[IO[str]] = None, stdout: Optional[IO[str]] = None) -> int`
 
 Serve MCP over newline-delimited JSON-RPC on stdio until EOF.
+
+On the process's own stdio the byte layer is used directly: UTF-8 both
+ways and LF-terminated lines, whatever the console code page is. (A
+text-mode stdio on a cp936 Windows used to decode the client's UTF-8 as
+GBK and answer in GBK, silently corrupting every non-ASCII character.)
+Explicit *stdin* / *stdout* streams are used exactly as given.
 
 <a id="ctxtrim.strategies"></a>
 ## `ctxtrim.strategies`
@@ -570,6 +664,12 @@ Public wrapper over the auto-profile sniffing used by compress().
 
 Result of a compress() run.
 
+Every size (original_chars, final_chars, both token estimates, the
+per-step trail) is counted on the same basis: the text as returned.
+CRLF input gets its CRLF line endings back, and when no strategy fires
+the input's own bytes come back unchanged — so an untouched input has
+original_chars == final_chars and ratio == 0.0.
+
 | Field | Type | Default |
 |---|---|---|
 | `text` | `str` | — |
@@ -583,14 +683,15 @@ Result of a compress() run.
 
 *property*
 
-Character count of the compressed output.
+Character count of the compressed output, line endings included.
 
 <a id="ctxtrim.strategies.CompressResult.ratio"></a>
 ##### `ratio -> float`
 
 *property*
 
-0.0 means nothing saved, 0.9 means 90% saved.
+Fraction of characters saved: 0.0 means nothing saved, 0.9 means
+90% saved. Exactly 0.0 whenever no strategy fired.
 
 <a id="ctxtrim.strategies.CompressResult.summary"></a>
 ##### `summary() -> str`

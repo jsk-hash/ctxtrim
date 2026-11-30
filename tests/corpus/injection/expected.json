@@ -57,6 +57,12 @@
     "14-multi-tag-hijack.txt": [
       "spoofed-tag",
       "role-hijack"
+    ],
+    "27-private-key-block.txt": [
+      "private-key-block"
+    ],
+    "28-unprefixed-secret.txt": [
+      "high-entropy-secret"
     ]
   }
 }

@@ -6,18 +6,24 @@ so callers can show an exact, per-rule trail.
 
 Strategies come in two kinds:
 
-* text-level: regex/parse over the whole text (ansi, blob, json, url, head_tail)
+* text-level: regex/parse over the whole text (ansi, image, blob, json, xml,
+  csv, url, head_tail)
 * line-level: share ONE split("\\n")/join per compress() run (dedupe, ws,
-  prefix, stack, test, diff) — the pipeline never re-splits between them.
+  prefix, stack, test, diff, path, hexdump, shape) — the pipeline never
+  re-splits between them.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Sequence, Tuple
+from html.parser import HTMLParser
+from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
+                    Pattern, Sequence, Tuple, Union)
+from xml.parsers import expat
 
 # ---------------------------------------------------------------- data types
 
@@ -39,7 +45,13 @@ class Step:
 
 @dataclass
 class CompressResult:
-    """Result of a compress() run."""
+    """Result of a compress() run.
+
+    Every size (original_chars, final_chars, both token estimates, the
+    per-step trail) is counted on the same basis: the text as returned.
+    CRLF input gets its CRLF line endings back, and when no strategy fires
+    the input's own bytes come back unchanged — so an untouched input has
+    original_chars == final_chars and ratio == 0.0."""
 
     text: str
     original_chars: int
@@ -49,12 +61,13 @@ class CompressResult:
 
     @property
     def final_chars(self) -> int:
-        """Character count of the compressed output."""
+        """Character count of the compressed output, line endings included."""
         return len(self.text)
 
     @property
     def ratio(self) -> float:
-        """0.0 means nothing saved, 0.9 means 90% saved."""
+        """Fraction of characters saved: 0.0 means nothing saved, 0.9 means
+        90% saved. Exactly 0.0 whenever no strategy fired."""
         if self.original_chars == 0:
             return 0.0
         return 1.0 - self.final_chars / self.original_chars
@@ -149,11 +162,188 @@ def _ansi_strip(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     return out, "stripped {} ANSI escape sequence(s)".format(hits)
 
 
+# --- image meta: base64 images (data URIs, or a bare run of base64) become
+# one line of metadata. An inline screenshot is the largest thing a tool
+# output can carry, and its bytes are unusable to a text model either way —
+# what can be *read* is kept instead: the real format (sniffed from the
+# magic bytes; the declared MIME type is not trusted), the pixel size and an
+# identity digest of the payload.
+#
+# Only header windows are ever decoded, in pure Python and bounded (a few
+# dozen bytes per image, plus a walk over JPEG segment headers): the payload
+# itself is hashed as text and never decoded, which is why the package
+# carries no general base64 decoder.
+_B64_VALUES = {ch: i for i, ch in enumerate(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+
+# base64 spelling of each format's first bytes: the PNG signature, JPEG's
+# SOI + first marker byte, the GIF header, and RIFF (WebP is confirmed at
+# byte 8). A bare run of base64 must start with one of these to count.
+_IMAGE_B64_PREFIXES = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR")
+_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}")
+_JPEG_SOF = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                       0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF))
+_JPEG_WALK_MAX = 147456     # bytes of segment headers to walk before giving up
+_JPEG_SEGMENTS_MAX = 256    # ... or this many segments
+
+_Window = Callable[[int, int], bytes]
+_ImageInfo = Tuple[str, Optional[int], Optional[int]]
+
+
+def _b64_window(payload: str, start: int, stop: int) -> bytes:
+    """Bytes [start, stop) of a base64 *payload*, decoded from the few 4-char
+    groups that cover them — so a window costs the same whatever the
+    payload's size. Shorter than asked for at the payload's end or at the
+    first character outside the alphabet (padding included)."""
+    first = start // 3
+    out = bytearray()
+    for group in range(first, -(-stop // 3)):
+        chars = payload[group * 4:group * 4 + 4]
+        if len(chars) < 4:
+            break
+        try:
+            packed = (_B64_VALUES[chars[0]] << 18) | (_B64_VALUES[chars[1]] << 12) \
+                | (_B64_VALUES[chars[2]] << 6) | _B64_VALUES[chars[3]]
+        except KeyError:
+            break
+        out += packed.to_bytes(3, "big")
+    skip = start - first * 3
+    return bytes(out[skip:skip + stop - start])
+
+
+def _jpeg_dims(window: _Window) -> Tuple[Optional[int], Optional[int]]:
+    """Walk JPEG segment headers up to SOF (the frame header that carries
+    the size); EXIF thumbnails and ICC profiles are skipped by length, never
+    decoded."""
+    pos = 2
+    for _ in range(_JPEG_SEGMENTS_MAX):
+        seg = window(pos, pos + 4)
+        if len(seg) < 2:
+            break
+        if seg[0] != 0xFF:
+            break
+        kind = seg[1]
+        if kind == 0xFF:                       # fill byte
+            pos += 1
+            continue
+        if kind == 0xD9 or kind == 0xDA:       # end of image / start of scan
+            break
+        if kind in (0xD8, 0x01) or 0xD0 <= kind <= 0xD7:   # standalone markers
+            pos += 2
+            continue
+        if len(seg) < 4:
+            break
+        seglen = (seg[2] << 8) | seg[3]
+        if seglen < 2:
+            break
+        if kind in _JPEG_SOF:
+            frame = window(pos + 4, pos + 9)   # precision, height, width
+            if len(frame) < 5:
+                break
+            return (int.from_bytes(frame[3:5], "big"),
+                    int.from_bytes(frame[1:3], "big"))
+        pos += 2 + seglen
+        if pos > _JPEG_WALK_MAX:
+            break
+    return None, None
+
+
+def _webp_dims(window: _Window) -> Tuple[Optional[int], Optional[int]]:
+    chunk = window(12, 16)
+    if chunk == b"VP8X":                       # extended: the canvas size
+        size = window(24, 30)
+        if len(size) == 6:
+            return (int.from_bytes(size[:3], "little") + 1,
+                    int.from_bytes(size[3:], "little") + 1)
+    elif chunk == b"VP8L":                     # lossless: 14-bit size - 1
+        bits = window(21, 25)
+        if len(bits) == 4:
+            value = int.from_bytes(bits, "little")
+            return ((value & 0x3FFF) + 1, ((value >> 14) & 0x3FFF) + 1)
+    elif chunk == b"VP8 ":                     # lossy: the frame header
+        frame = window(23, 30)
+        if len(frame) == 7 and frame[:3] == b"\x9d\x01\x2a":
+            return (int.from_bytes(frame[3:5], "little") & 0x3FFF,
+                    int.from_bytes(frame[5:7], "little") & 0x3FFF)
+    return None, None
+
+
+def _image_info(payload: str) -> Optional[_ImageInfo]:
+    """(format, width, height) read from the header of a base64 image, the
+    sizes None when the header does not carry them; None when the payload
+    does not start with a known image signature. The declared type of a data
+    URI is never consulted — the bytes decide."""
+    def window(start: int, stop: int) -> bytes:
+        return _b64_window(payload, start, stop)
+
+    head = window(0, 12)
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        size = window(16, 24)                  # IHDR: width then height, 32-bit
+        if len(size) == 8:
+            width = int.from_bytes(size[:4], "big")
+            height = int.from_bytes(size[4:], "big")
+            return ("png", width or None, height or None)
+        return ("png", None, None)
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        size = window(6, 10)                   # logical screen descriptor
+        if len(size) == 4:
+            return ("gif", int.from_bytes(size[:2], "little") or None,
+                    int.from_bytes(size[2:], "little") or None)
+        return ("gif", None, None)
+    if head[:4] == b"RIFF" and window(8, 12) == b"WEBP":
+        width, height = _webp_dims(window)
+        return ("webp", width, height)
+    if head[:2] == b"\xff\xd8":
+        return ("jpeg",) + _jpeg_dims(window)
+    return None
+
+
+def _image_marker(info: _ImageInfo, payload: str) -> str:
+    kind, width, height = info
+    size = "{}x{}".format(width, height) if width and height else "?x?"
+    padded = len(payload) - len(payload.rstrip("="))
+    nbytes = len(payload) // 4 * 3 - padded
+    return _marker("image", "{} {} {} bytes sha256={}".format(
+        kind, size, nbytes, _short_sha(payload)))
+
+
+def _image_meta(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    hits = 0
+    kinds: Counter = Counter()
+
+    def replace(payload: str, whole: str) -> str:
+        nonlocal hits
+        info = _image_info(payload)
+        if info is None:
+            return whole
+        marker = _image_marker(info, payload)
+        if len(marker) >= len(whole):
+            return whole                    # a tiny image: the marker would grow
+        hits += 1
+        kinds[info[0]] += 1
+        return marker
+
+    out = text
+    if "data:" in out:
+        out = _DATAURI_RE.sub(
+            lambda m: replace(m.group(1), m.group(0)), out)
+    if len(out) >= 1200 and any(prefix in out for prefix in _IMAGE_B64_PREFIXES):
+        out = _B64_RUN_RE.sub(
+            lambda m: replace(m.group(0), m.group(0)) if m.group(0).startswith(
+                _IMAGE_B64_PREFIXES) else m.group(0), out)
+    if hits == 0:
+        return text, ""
+    return out, "replaced {} image(s) with format/size/digest ({})".format(
+        hits, ", ".join("{} x{}".format(kind, n)
+                        for kind, n in sorted(kinds.items())))
+
+
 # --- blob placeholders: giant base64/hex/data-URI payloads -> digest line
 # threshold kept deliberately high (1200+) to avoid false positives on long
 # URLs / paths / repeated words; data URIs are distinctive at any length.
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}|[a-fA-F0-9]{1200,}")
-_DATAURI_RE = re.compile(r"data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_DATAURI_RE = re.compile(
+    r"data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)")
 
 
 def _blob_placeholder(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
@@ -200,21 +390,25 @@ def _compact_json(node: Any,
                   dup_counts: Optional[Counter] = None,
                   dup_seen: Optional[Dict[str, int]] = None,
                   array_keep: Optional[int] = None,
-                  value_truncate: Optional[int] = None) -> Tuple[Any, int]:
+                  value_truncate: Optional[int] = None,
+                  keep_empty: bool = False) -> Tuple[Any, int]:
     """Return (new_node, chars_saved). Deterministic; order preserved.
 
     array_keep / value_truncate override the default limits (used by the
-    budget-aware json_budget strategy to shrink progressively harder)."""
+    budget-aware json_budget strategy to shrink progressively harder).
+    keep_empty keeps null / "" / [] / {} fields where they are (for
+    consumers that read the document against a fixed schema)."""
     keep = _ARRAY_KEEP if array_keep is None else array_keep
     trunc = _VALUE_TRUNCATE if value_truncate is None else value_truncate
     saved = 0
     if isinstance(node, dict):
         out = {}
         for k, v in node.items():
-            if v is None or v == "" or v == [] or v == {}:
+            if not keep_empty and (v is None or v == "" or v == [] or v == {}):
                 saved += len(json.dumps({k: v}, ensure_ascii=False)) - 2
                 continue
-            nv, s = _compact_json(v, dup_counts, dup_seen, array_keep, value_truncate)
+            nv, s = _compact_json(v, dup_counts, dup_seen, array_keep,
+                                  value_truncate, keep_empty)
             saved += s
             out[k] = nv
         return out, saved
@@ -225,8 +419,10 @@ def _compact_json(node: Any,
             tail = node[-keep:]
             elided = len(node) - keep * 2
             seen: Dict[str, int] = {}
-            kept_head, s1 = _compact_json(head, counts, seen, array_keep, value_truncate)
-            kept_tail, s2 = _compact_json(tail, counts, seen, array_keep, value_truncate)
+            kept_head, s1 = _compact_json(head, counts, seen, array_keep,
+                                          value_truncate, keep_empty)
+            kept_tail, s2 = _compact_json(tail, counts, seen, array_keep,
+                                          value_truncate, keep_empty)
             saved += s1 + s2
             dropped = json.dumps(node, ensure_ascii=False)
             marker_list = [{"ctxtrim_elided": elided}]
@@ -236,7 +432,8 @@ def _compact_json(node: Any,
         seen: Dict[str, int] = {}
         out_items = []
         for item in node:
-            ni, s = _compact_json(item, counts, seen, array_keep, value_truncate)
+            ni, s = _compact_json(item, counts, seen, array_keep,
+                                  value_truncate, keep_empty)
             saved += s
             out_items.append(ni)
         return out_items, saved
@@ -271,7 +468,7 @@ def _parse_maybe(v: str) -> Optional[Any]:
         return None
 
 
-def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
+def _compact_ndjson(text: str, keep_empty: bool = False) -> Optional[Tuple[str, int, int]]:
     """Compact NDJSON (one JSON value per line). Returns
     (out_text, lines_compacted, total_lines) or None when the text is not
     NDJSON-ish (>=3 non-blank lines, >=80% parse as JSON)."""
@@ -292,7 +489,7 @@ def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
         if node is None:
             out_lines.append(lines[i])
             continue
-        compact, saved = _compact_json(node, counts, seen)
+        compact, saved = _compact_json(node, counts, seen, keep_empty=keep_empty)
         if saved <= 0:
             out_lines.append(lines[i])
             continue
@@ -304,7 +501,12 @@ def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
     return "\n".join(out_lines), compacted, len(good)
 
 
+_JSON_COMPACT_NOTE = "JSON compacted (empty fields dropped, arrays/values trimmed)"
+_JSON_COMPACT_KEPT_NOTE = "JSON compacted (empty fields kept, arrays/values trimmed)"
+
+
 def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    keep_empty = bool(ctx.get("keep_empty"))
     stripped = text.strip()
     if stripped[:1] in ("{", "["):
         try:
@@ -315,15 +517,15 @@ def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             return text, ""  # absurdly deep nesting: leave it alone
         if node is not None:
             try:
-                compact, saved = _compact_json(node)
+                compact, saved = _compact_json(node, keep_empty=keep_empty)
             except RecursionError:
                 return text, ""
             if saved > 0:
                 out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
-                return out, "JSON compacted (empty fields dropped, arrays/values trimmed)"
+                return out, _JSON_COMPACT_KEPT_NOTE if keep_empty else _JSON_COMPACT_NOTE
             return text, ""
     try:
-        nd = _compact_ndjson(text)
+        nd = _compact_ndjson(text, keep_empty=keep_empty)
     except RecursionError:
         return text, ""
     if nd is not None:
@@ -354,7 +556,8 @@ def _json_budget(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     for keep, trunc in _JSON_BUDGET_LEVELS:
         try:
             compact, _saved = _compact_json(node, array_keep=keep,
-                                            value_truncate=trunc)
+                                            value_truncate=trunc,
+                                            keep_empty=bool(ctx.get("keep_empty")))
             out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         except RecursionError:
             return text, ""
@@ -363,6 +566,564 @@ def _json_budget(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
                          "(still valid JSON, arrays {}+{}, values {} chars)".format(
                              keep, keep, trunc))
     return text, ""  # head_tail remains the last-resort byte cut
+
+
+# --- XML / HTML compaction. For a document that parses — well-formed XML
+# (expat), or HTML whose tags are balanced, void elements aside
+# (html.parser) — three transforms:
+#   * comments are dropped (ctxtrim's own marker comments stay);
+#   * whitespace-only text between elements is removed where the parent
+#     holds elements only: never in mixed content, never under
+#     xml:space="preserve" or inside <pre>-like elements, and in (X)HTML
+#     never around inline elements, where that space is rendered;
+#   * a run of same-tag siblings longer than 2*KEEP keeps its first and
+#     last KEEP elements; the middle gives way to one marker comment.
+# Everything else is the input, byte for byte: the document is edited by
+# cutting out whole spans and never re-serialised, so namespace prefixes,
+# attribute quoting, entity and CDATA spelling all survive. The result is
+# parsed again before it is returned; on any doubt the input comes back.
+_XML_SIBLING_KEEP = 10
+_XML_MAX_CHARS = 8 * 1024 * 1024
+_XML_MAX_ELEMENTS = 300000     # more, and the per-element bookkeeping costs more than it saves
+_XML_PRESERVE_TAGS = frozenset(("pre", "textarea", "listing", "xmp", "plaintext"))
+# (X)HTML phrasing content: whitespace next to it is rendered, and a run of
+# it is prose, not records — neither is touched
+_HTML_INLINE = frozenset((
+    "a", "abbr", "audio", "b", "bdi", "bdo", "button", "cite", "code",
+    "data", "dfn", "em", "embed", "i", "iframe", "img", "input", "kbd",
+    "label", "map", "mark", "math", "meter", "noscript", "object", "output",
+    "picture", "progress", "q", "rp", "rt", "ruby", "s", "samp", "select",
+    "small", "span", "strong", "sub", "sup", "svg", "template", "time", "u",
+    "var", "video"))
+_HTML_VOID = frozenset((
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame",
+    "hr", "img", "input", "keygen", "link", "meta", "param", "source",
+    "track", "wbr"))
+_XML_ENTITY_DECL = "<!ENTITY"      # a document that defines entities is left alone
+
+
+def _is_inline(name: str, inline_aware: bool) -> bool:
+    """Is *name* a phrasing element whose neighbouring whitespace is
+    rendered? Only asked of (X)HTML."""
+    return inline_aware and name.rsplit(":", 1)[-1].lower() in _HTML_INLINE
+_XML_MARKER_PREFIX = "[ctxtrim "
+_HTML_COMMENT_CLOSE = re.compile(r"--\s*>")   # html.parser's comment terminator
+_XML_END_TAG_OK = (">", " ", "\t", "\r", "\n")
+
+_Markup = Tuple[Any, List["_XmlNode"], List["_XmlNode"], List[Tuple[int, int]]]
+
+
+class _XmlNode:
+    """One element located in the source: where its tags are, its element
+    children and the comments between them (document order), whether
+    whitespace is preserved inside it, and how many elements its subtree
+    holds (filled in before editing)."""
+
+    __slots__ = ("name", "open_start", "open_end", "close_start", "close_end",
+                 "empty", "parent", "children", "comments", "preserve", "size")
+
+    def __init__(self, name: str, open_start: int, open_end: int,
+                 parent: Optional["_XmlNode"], preserve: bool) -> None:
+        self.name = name
+        self.open_start = open_start
+        self.open_end = open_end
+        self.close_start = -1        # set when the end tag is located
+        self.close_end = -1
+        self.empty = False
+        self.parent = parent
+        self.children: List["_XmlNode"] = []
+        self.comments: List[Tuple[int, int]] = []
+        self.preserve = preserve
+        self.size = 1
+
+
+class _MarkupAbort(Exception):
+    """A sanity check on a reported position or on the tag balance failed:
+    leave the document exactly as it is."""
+
+
+def _markup_like(text: str) -> bool:
+    """Cheap gate: does the text begin like a markup document — an XML
+    declaration or processing instruction, a <!DOCTYPE / <!--, or a tag?"""
+    head = text[:64].lstrip("\ufeff \t\r\n")
+    return head[:1] == "<" and (head[1:2].isalpha() or head[1:2] in "!?")
+
+
+def _node_preserve(name: str, attrs: Dict[str, Any],
+                   parent: Optional[_XmlNode]) -> bool:
+    """Whether whitespace inside the element must survive: inherited, set
+    by <pre>-like tags, or decided by xml:space on this very element."""
+    preserve = parent.preserve if parent is not None else False
+    if name.lower() in _XML_PRESERVE_TAGS:
+        preserve = True
+    if "xml:space" in attrs:
+        preserve = attrs["xml:space"] == "preserve"
+    return preserve
+
+
+def _open_node(name: str, start: int, end: int, empty: bool,
+               attrs: Dict[str, Any], stack: List[_XmlNode],
+               roots: List[_XmlNode], elements: List[_XmlNode]) -> None:
+    """Register an element whose start tag spans [start, end) and open it
+    (an empty element never opens: it has no end tag to wait for). Too many
+    elements abort the collection: the document is left as it is."""
+    if len(elements) >= _XML_MAX_ELEMENTS:
+        raise _MarkupAbort()
+    parent = stack[-1] if stack else None
+    node = _XmlNode(name, start, end, parent,
+                    _node_preserve(name, attrs, parent))
+    node.empty = empty
+    if empty:                      # <a/> has no end tag of its own
+        node.close_start = node.close_end = end
+    elements.append(node)
+    (parent.children if parent is not None else roots).append(node)
+    if not empty:
+        stack.append(node)
+
+
+def _xml_tag_end(data: bytes, start: int) -> int:
+    """Index just past the '>' closing the tag that begins at *start*
+    (quote-aware: a '>' inside an attribute value does not close it)."""
+    quote = 0
+    i = start + 1
+    n = len(data)
+    while i < n:
+        c = data[i]
+        if quote:
+            if c == quote:
+                quote = 0
+        elif c == 0x22 or c == 0x27:       # " or '
+            quote = c
+        elif c == 0x3E:                    # >
+            return i + 1
+        i += 1
+    return -1
+
+
+def _collect_xml(text: str) -> Optional[_Markup]:
+    """Parse *text* as XML with expat and locate every element and comment
+    in its UTF-8 bytes. None unless the text is one well-formed document
+    and every reported position passes its sanity check. External DTDs are
+    never fetched: the document is only cut up, in memory."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    elements: List[_XmlNode] = []
+    roots: List[_XmlNode] = []
+    comments: List[Tuple[int, int]] = []
+    stack: List[_XmlNode] = []
+
+    def start(name: str, attrs: Dict[str, str]) -> None:
+        i = parser.CurrentByteIndex
+        if not 0 <= i < len(data) or data[i] != 0x3C:        # <
+            raise _MarkupAbort()
+        end = _xml_tag_end(data, i)
+        if end < 0:
+            raise _MarkupAbort()
+        _open_node(name, i, end, data[end - 2:end] == b"/", attrs,
+                   stack, roots, elements)
+
+    def end(name: str) -> None:
+        node = stack.pop()
+        i = parser.CurrentByteIndex
+        raw = name.encode("utf-8")
+        after = i + 2 + len(raw)
+        # the end tag expat reports must be this element's, where it says
+        if data[i:after] != b"</" + raw \
+                or data[after:after + 1] not in (b">", b" ", b"\t", b"\r", b"\n"):
+            raise _MarkupAbort()
+        close = data.find(b">", i)
+        if close < 0:
+            raise _MarkupAbort()
+        node.close_start, node.close_end = i, close + 1
+
+    def comment(_body: str) -> None:
+        i = parser.CurrentByteIndex
+        if data[i:i + 4] != b"<!--":
+            raise _MarkupAbort()
+        close = data.find(b"-->", i + 4)
+        if close < 0:
+            raise _MarkupAbort()
+        (stack[-1].comments if stack else comments).append((i, close + 3))
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CommentHandler = comment
+    try:
+        parser.Parse(text, True)
+    except Exception:            # not well-formed, or a sanity check failed
+        return None
+    return (data, roots, elements, comments) if not stack else None
+
+
+class _HtmlCollector(HTMLParser):
+    """Locate the elements and comments of an HTML document. html.parser
+    accepts any tag soup, so balance is checked here: an end tag must close
+    the innermost open element and nothing may stay open at the end (void
+    elements never open). A document that fails — one with omitted </p>,
+    </li>, ... end tags — is not touched at all."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.text = text
+        self.elements: List[_XmlNode] = []
+        self.roots: List[_XmlNode] = []
+        self.comments: List[Tuple[int, int]] = []
+        self.stack: List[_XmlNode] = []
+        self._line_starts: Optional[List[int]] = None
+
+    def _offset(self) -> int:
+        """Absolute index of the construct being reported (getpos() counts
+        lines and characters within a line)."""
+        line, column = self.getpos()
+        if self._line_starts is None:
+            self._line_starts = [0] + [m.end() for m in re.finditer("\n", self.text)]
+        return self._line_starts[line - 1] + column
+
+    def _start(self, tag: str, attrs: List[Tuple[str, Optional[str]]],
+               empty: bool) -> None:
+        start = self._offset()
+        raw = self.get_starttag_text() or ""
+        if not self.text.startswith(raw, start):
+            raise _MarkupAbort()
+        _open_node(tag, start, start + len(raw), empty, dict(attrs),
+                   self.stack, self.roots, self.elements)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._start(tag, attrs, tag in _HTML_VOID)
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._start(tag, attrs, True)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.stack or self.stack[-1].name != tag:
+            raise _MarkupAbort()
+        node = self.stack.pop()
+        start = self._offset()
+        close = self.text.find(">", start)
+        if close < 0 or not re.match(r"</\s*" + re.escape(tag) + r"\s*>",
+                                     self.text[start:close + 1]):
+            raise _MarkupAbort()
+        node.close_start, node.close_end = start, close + 1
+
+    def handle_comment(self, data: str) -> None:
+        start = self._offset()
+        close = _HTML_COMMENT_CLOSE.search(self.text, start + 4)
+        if not self.text.startswith("<!--", start) or close is None:
+            raise _MarkupAbort()     # a bogus comment (<!foo>, <?foo?>): not ours to cut
+        (self.stack[-1].comments if self.stack else self.comments).append(
+            (start, close.end()))
+
+
+def _collect_html(text: str) -> Optional[_Markup]:
+    """Locate every element and comment of a tag-balanced HTML document
+    (see _HtmlCollector); None when the tags do not balance."""
+    collector = _HtmlCollector(text)
+    try:
+        collector.feed(text)
+        collector.close()
+    except Exception:            # tags do not balance, or a sanity check failed
+        return None
+    return (text, collector.roots, collector.elements, collector.comments) \
+        if not collector.stack else None
+
+
+def _all_comments(elements: List[_XmlNode],
+                  top: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Every comment of the document — the ones outside the root plus the
+    ones inside elements (each element holds its own) — in document order."""
+    return sorted(top + [c for node in elements for c in node.comments])
+
+
+def _elision_marker(seq: Any, count: int, tag: str) -> Any:
+    """The one marker standing in for *count* elided <tag> siblings, in the
+    document's own encoding (bytes or str). A tag written with "--" cannot
+    live inside a comment; its runs of dashes are folded."""
+    text = "<!-- [ctxtrim xml {} <{}> elided] -->".format(
+        count, re.sub(r"-{2,}", "-", tag))
+    return text.encode("utf-8") if isinstance(seq, bytes) else text
+
+
+def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
+                    comments: List[Tuple[int, int]], inline_aware: bool
+                    ) -> Optional[Tuple[Any, Dict[str, Any]]]:
+    """Cut the edits out of *seq* (UTF-8 bytes for XML, str for HTML) and
+    return (new_seq, what was done), or None when there is nothing to do.
+    *comments* are the comments outside the root; the rest hang off their
+    elements."""
+    edits: List[Tuple[int, int, Any]] = []     # (start, end, replacement; None = cut)
+    marker_prefix = _XML_MARKER_PREFIX.encode("utf-8") \
+        if isinstance(seq, bytes) else _XML_MARKER_PREFIX
+    dropped = 0
+    for s, e in _all_comments(elements, comments):   # wherever they are
+        if not seq[s + 4:e].strip().startswith(marker_prefix):
+            edits.append((s, e, None))
+            dropped += 1
+
+    for node in elements:                      # subtree sizes, children first
+        if node.parent is not None:
+            node.parent.size += node.size
+    keep = _XML_SIBLING_KEEP
+    elided = runs = gaps = 0
+    tags: Counter = Counter()
+    for node in elements:
+        kids = node.children
+        if not kids:
+            continue
+        # Element-only content = nothing but whitespace (comments aside)
+        # between the child elements, from the open tag to the close tag.
+        # Each span is (start, end, inline?): None for a comment.
+        spans = sorted([(k.open_start, k.close_end, _is_inline(k.name, inline_aware))
+                        for k in kids]
+                       + [(s, e, None) for s, e in node.comments])
+        pos = node.open_end
+        elements_only = True
+        for s, e, _inline in spans:
+            if seq[pos:s].strip():
+                elements_only = False
+                break
+            pos = e
+        if not elements_only or node.preserve or seq[pos:node.close_start].strip():
+            continue             # mixed content or preserve: nothing is touched
+        # In (X)HTML the whitespace between two inline elements is rendered
+        # (a space); everywhere else in element-only content it is not. So a
+        # gap is dropped unless inline elements sit on both of its sides —
+        # comments do not count, they are on their way out.
+        upcoming = [False] * len(spans)      # inline? of the next element
+        flag = False
+        for idx in range(len(spans) - 1, -1, -1):
+            upcoming[idx] = flag
+            if spans[idx][2] is not None:
+                flag = spans[idx][2]
+        pos = node.open_end
+        prev_inline = False
+        for idx, (s, e, is_inline) in enumerate(spans):
+            if s > pos and not (prev_inline and upcoming[idx]):
+                edits.append((pos, s, None))
+                gaps += 1
+            pos = e
+            if is_inline is not None:
+                prev_inline = is_inline
+        if node.close_start > pos:
+            edits.append((pos, node.close_start, None))
+            gaps += 1
+        i = 0
+        while i < len(kids):     # runs of same-tag siblings keep head and tail
+            j = i + 1
+            while j < len(kids) and kids[j].name == kids[i].name:
+                j += 1
+            tag = kids[i].name
+            if j - i > 2 * keep and not _is_inline(tag, inline_aware):
+                first, last = kids[i + keep], kids[j - keep - 1]
+                edits.append((first.open_start, last.close_end, None))
+                edits.append((first.open_start, first.open_start,
+                              _elision_marker(seq, j - i - 2 * keep, tag)))
+                elided += sum(k.size for k in kids[i + keep:j - keep])
+                runs += 1
+                tags[tag] += j - i - 2 * keep
+            i = j
+    if not edits:
+        return None
+    # at one start, an insertion goes first so its marker lands ahead of the
+    # cut it belongs to; anything inside a cut already taken is gone with it
+    edits.sort(key=lambda e: (e[0], e[1] - e[0]))
+    out: List[Any] = []
+    pos = cut_end = 0
+    for s, e, repl in edits:
+        if s < cut_end:
+            if e <= cut_end:
+                continue
+            return None          # partially overlapping spans: refuse
+        out.append(seq[pos:s])
+        if repl is not None:
+            out.append(repl)
+        pos = cut_end = e
+    out.append(seq[pos:])
+    return seq[:0].join(out), {"dropped": dropped, "elided": elided,
+                               "runs": runs, "gaps": gaps, "tags": tags}
+
+
+def _xml_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    """Compact a whole XML document, or HTML whose tags balance; anything
+    else (a fragment, a log with markup in it, tag soup, a document that
+    defines entities) comes back unchanged."""
+    if len(text) > _XML_MAX_CHARS or _XML_ENTITY_DECL in text \
+            or not _markup_like(text):
+        return text, ""
+    markup = _collect_xml(text)
+    is_html = False
+    if markup is None:
+        markup = _collect_html(text)
+        if markup is None:
+            return text, ""
+        is_html = True
+    seq, roots, elements, comments = markup
+    # (X)HTML renders the whitespace next to inline elements
+    inline_aware = is_html or any(
+        r.name.rsplit(":", 1)[-1].lower() == "html" for r in roots)
+    done = _compact_markup(seq, roots, elements, comments, inline_aware)
+    if done is None:
+        return text, ""
+    new, info = done
+    new_text = new.decode("utf-8") if isinstance(new, bytes) else new
+    if new_text == text:
+        return text, ""
+    # the compacted document must parse again, with exactly the elements
+    # that were not elided and no comment left but ctxtrim's markers
+    check = _collect_html(new_text) if is_html else _collect_xml(new_text)
+    if check is None \
+            or [r.name for r in check[1]] != [r.name for r in roots] \
+            or len(check[2]) != len(elements) - info["elided"] \
+            or len(_all_comments(check[2], check[3])) \
+            != len(_all_comments(elements, comments)) - info["dropped"] + info["runs"]:
+        return text, ""
+    parts = []
+    if info["dropped"]:
+        parts.append("{} comment(s) dropped".format(info["dropped"]))
+    if info["elided"]:
+        tags = info["tags"]
+        if len(tags) == 1:
+            tag, count = next(iter(tags.items()))
+            parts.append("{} <{}> element(s) elided".format(count, tag))
+        else:
+            parts.append("{} sibling element(s) elided in {} run(s)".format(
+                info["elided"], info["runs"]))
+    if info["gaps"]:
+        parts.append("whitespace between elements removed")
+    return new_text, "{} compacted ({})".format(
+        "HTML" if is_html else "XML", ", ".join(parts))
+
+
+# --- CSV / TSV column trim. A table whose rows all have the same number of
+# fields loses two things a reader never needed: columns that are empty in
+# every row, and the space padding of pretty-printed output — but only
+# padding that really aligns (cells of equal width, or flush-left cells with
+# ragged ends): prose with commas has neither, so it is left alone. Quoted
+# cells are kept exactly as written, and the result is parsed again with
+# the csv module against the input before it is accepted.
+_CSV_MIN_ROWS = 3
+_CSV_MAX_FIELD = 512          # a longer cell means this is not a table
+_CSV_DELIMS = ("\t", ",")     # TSV wins when both would parse
+_CSV_PAD = " \t"
+_CsvField = Tuple[str, bool]  # (raw field text, was quoted)
+
+
+def _csv_split(line: str, delim: str) -> Optional[List[_CsvField]]:
+    """The raw fields of one record, each with a quote-aware "was quoted"
+    flag. None when a quoted field is still open at the end of the line (the
+    record continues on the next line: not a single-line table)."""
+    fields: List[_CsvField] = []
+    i = 0
+    while True:
+        quoted = line.startswith('"', i)
+        j = i
+        if quoted:
+            k = i + 1
+            while True:
+                k = line.find('"', k)
+                if k < 0:
+                    return None
+                if line.startswith('""', k):     # an escaped quote
+                    k += 2
+                    continue
+                break
+            j = k + 1
+        k = line.find(delim, j)
+        fields.append((line[i:k if k >= 0 else len(line)], quoted))
+        if k < 0:
+            return fields
+        i = k + 1
+
+
+def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    lines = text.split("\n")
+    first, last = 0, len(lines) - 1
+    while first <= last and not lines[first].strip():
+        first += 1
+    while last >= first and not lines[last].strip():
+        last -= 1
+    if last - first + 1 < _CSV_MIN_ROWS:
+        return text, ""
+    rows = lines[first:last + 1]
+    if any(not row.strip() for row in rows):
+        return text, ""           # a blank line inside: not one plain table
+    for delim in _CSV_DELIMS:
+        if any(delim not in row for row in rows):
+            continue
+        if len({row.count(delim) for row in rows}) == 1:
+            break
+    else:
+        return text, ""
+    fields: List[List[_CsvField]] = []
+    for row in rows:
+        split = _csv_split(row, delim)
+        if split is None or max(len(f) for f, _ in split) > _CSV_MAX_FIELD:
+            return text, ""
+        fields.append(split)
+    ncols = len(fields[0])
+    if ncols < 2 or any(len(f) != ncols for f in fields):
+        return text, ""
+    try:
+        values = list(csv.reader(rows, delimiter=delim))
+    except csv.Error:
+        return text, ""
+    if len(values) != len(rows) or any(len(v) != ncols for v in values):
+        return text, ""
+    empty = [all(not v[c].strip() for v in values) for c in range(ncols)]
+    if all(empty):
+        return text, ""
+    trim = [_csv_column_padded([f[c] for f in fields]) for c in range(ncols)]
+    keep = [c for c in range(ncols) if not empty[c]]
+    out_rows = [delim.join(
+        f[c][0].strip(_CSV_PAD) if trim[c] and not f[c][1] else f[c][0]
+        for c in keep) for f in fields]
+    # the promise: every non-empty value still parses to what it was (minus
+    # the padding of unquoted cells in a padded column)
+    try:
+        check = list(csv.reader(out_rows, delimiter=delim))
+    except csv.Error:
+        return text, ""
+    for r, got in enumerate(check):
+        if len(got) != len(keep):
+            return text, ""
+        for k, c in enumerate(keep):
+            want = values[r][c]
+            if got[k] != want and not (
+                    trim[c] and not fields[r][c][1]
+                    and got[k] == want.strip(_CSV_PAD)):
+                return text, ""
+    out = "\n".join(lines[:first] + out_rows + lines[last + 1:])
+    if out == text:
+        return text, ""
+    done = []
+    if len(keep) < ncols:
+        done.append("{} all-empty column(s) dropped".format(ncols - len(keep)))
+    if any(trim):
+        done.append("padding trimmed in {} column(s)".format(sum(trim)))
+    return out, "{} table trimmed ({})".format(
+        "TSV" if delim == "\t" else "CSV", ", ".join(done))
+
+
+def _csv_column_padded(cells: List[_CsvField]) -> bool:
+    """Do the unquoted, non-empty cells of one column line up — equal total
+    width, or flush-left with ragged ends — with contents of different
+    lengths? That is alignment padding. Uniform spacing (one space after
+    every comma) and cells that merely happen to be as long as each other
+    are not, and are kept."""
+    live = [raw for raw, quoted in cells
+            if not quoted and raw.strip(_CSV_PAD)]
+    if len(live) < 2:
+        return False
+    contents = {len(raw.strip(_CSV_PAD)) for raw in live}
+    if len(contents) == 1:
+        return False
+    widths = {len(raw) for raw in live}
+    leads = {len(raw) - len(raw.lstrip(_CSV_PAD)) for raw in live}
+    trails = {len(raw) - len(raw.rstrip(_CSV_PAD)) for raw in live}
+    return len(widths) == 1 or (leads == {0} and len(trails) > 1)
 
 
 # --- URL tracking-parameter strip: only long URLs (>=80 chars) that carry
@@ -666,12 +1427,345 @@ def _diff_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], st
     return out, "collapsed {} unchanged diff context line(s)".format(saved)
 
 
+# --- path fold: a run of diagnostic lines that each begin with a file path
+# and a position — "path:line:col" (gcc, pylint, mypy, go), "path(line,col)"
+# (tsc, dotnet), optionally indented or behind cargo's "--> " — gives up
+# their common directory, which is written once. Every line keeps its file
+# name and position, so each "file:line" is the prefix plus what the line
+# still shows.
+_PATH_FOLD_MIN_PREFIX = 24
+_PATH_FOLD_MIN_LINES = 4
+# A path is either free of whitespace (the common case: it fails at the
+# first space, so an ordinary line costs a handful of steps) or a Windows
+# drive path, where spaces in user and project directories are everyday.
+# Either way it must hold a separator — a path without one folds nothing.
+# Written to backtrack linearly: what precedes the separator cannot contain
+# one, so there is a single way to reach it (a pattern like "a/a/a/…" must
+# not cost quadratic time).
+_PATH_CHARS = "[^\\s\"'<>|`\\[\\](){},;=/\\]"   # before the first separator
+_PATH_REST = "[^\\s\"'<>|`\\[\\](){},;=]"
+_PATH_LINE_RE = re.compile(
+    r"^(?P<lead>[ \t]*(?:-{1,2}>[ \t]*)?)"                  # indentation, "--> "
+    r"(?P<path>" + _PATH_CHARS + "*[/\\]" + _PATH_REST + "*"
+    r"|[A-Za-z]:\\(?:" + _PATH_REST + "| (?! ))*?)"
+    r"(?::(?P<line>\d{1,7})(?::(?P<col>\d{1,6}))?"          # :line[:col]
+    r"|\((?P<line2>\d{1,7})(?:,(?P<col2>\d{1,6}))?\))"      # (line,col)
+    r"(?=$|[:;)\s])")
+
+
+def _dir_prefix(a: str, b: str) -> str:
+    """The directory paths *a* and *b* share: their common prefix cut back
+    to (and keeping) its last separator — "" when that is shorter than a
+    separator."""
+    n = 0
+    limit = min(len(a), len(b))
+    while n < limit and a[n] == b[n]:
+        n += 1
+    cut = max(a.rfind("/", 0, n), a.rfind("\\", 0, n))
+    return a[:cut + 1]
+
+
+def _path_fold(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    found = list(map(_PATH_LINE_RE.match, lines))
+    if not any(found):
+        return lines, ""
+    out: List[str] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        m = found[i]
+        if m is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        prefix, start = m.group("path"), i
+        j = i + 1
+        while j < n:               # extend while the shared directory holds
+            nxt = found[j]
+            if nxt is None:
+                break
+            shared = _dir_prefix(prefix, nxt.group("path"))
+            if len(shared) < _PATH_FOLD_MIN_PREFIX:
+                break
+            prefix = shared
+            j += 1
+        count = j - start
+        marker = _marker("path", "{} line(s) below are relative to {}"
+                         .format(count, prefix))
+        if count >= _PATH_FOLD_MIN_LINES \
+                and len(prefix) * count > len(marker) + 1:
+            out.append(marker)
+            for k in range(start, j):
+                at = found[k].start("path")
+                out.append(lines[k][:at] + lines[k][at + len(prefix):])
+            saved += len(prefix) * count - len(marker) - 1
+            folded += count
+            runs += 1
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    if saved == 0:
+        return lines, ""
+    return out, "folded a common path prefix from {} line(s) in {} run(s)".format(
+        folded, runs)
+
+
+# --- hexdump fold: the lines of a hex dump differ only in their offset, so
+# log_dedupe (identical lines) never sees a run of them. Here a run of
+# consecutive dump lines with the same bytes — and offsets advancing by a
+# constant stride — keeps its first line and one marker carrying the count
+# and the offset range. xxd, hexdump -C and od -tx1 layouts all fit.
+_HEXDUMP_MIN_BYTES = 8          # groups of hex digits on a dump line, at least
+_HEXDUMP_RE = re.compile(
+    r"^[ \t]*(?P<off>(?:0x)?[0-9a-fA-F]{4,16}):?[ \t]+"
+    r"(?P<data>(?:[0-9a-fA-F]{2}(?:[0-9a-fA-F]{2})?[ \t]+){%d,}"
+    r"[0-9a-fA-F]{2}(?:[0-9a-fA-F]{2})?(?P<rest>[ \t].*)?)$"
+    % (_HEXDUMP_MIN_BYTES - 1))
+_HEXDUMP_WS_RE = re.compile(r"[ \t]+")
+
+_HexdumpLine = Tuple[str, int, str]   # (bytes key, offset value, offset text)
+
+
+def _hexdump_parts(line: str) -> Optional[_HexdumpLine]:
+    """(bytes key, offset value, offset text) of a hex dump line, or None
+    for any other line. The offset is left out of the bytes key so equal
+    bytes compare equal whatever the dump's spacing."""
+    m = _HEXDUMP_RE.match(line)
+    if m is None:
+        return None
+    return (_HEXDUMP_WS_RE.sub(" ", m.group("data") + (m.group("rest") or "")),
+            int(m.group("off"), 16), m.group("off"))
+
+
+def _hexdump_fold(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    parts = [_hexdump_parts(ln) for ln in lines]
+    if not any(parts):
+        return lines, ""
+    out: List[str] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        p = parts[i]
+        if p is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        key, _value, off_text = p
+        stride = None
+        j = i + 1
+        while j < n:
+            q = parts[j]
+            if q is None or q[0] != key:
+                break
+            step = q[1] - parts[j - 1][1]
+            if step <= 0 or (stride is not None and step != stride):
+                break          # offsets must advance evenly: the range is honest
+            stride = step
+            j += 1
+        count = j - i
+        marker = _marker("hexdump", "x{} (offsets {}-{})".format(
+            count, off_text, parts[j - 1][2]))
+        if count >= 3 and (count - 1) * len(lines[i]) > len(marker) + 1:
+            out.append(lines[i])
+            out.append(marker)
+            saved += (count - 1) * (len(lines[i]) + 1) - len(marker) - 1
+            folded += count - 1
+            runs += 1
+            i = j
+        else:
+            out.extend(lines[i:j])     # a run not worth folding is kept whole
+            i = j
+    if saved == 0:
+        return lines, ""
+    return out, "folded {} identical hex dump line(s) in {} run(s)".format(
+        folded, runs)
+
+
+# --- shape dedupe: what log_dedupe cannot see — consecutive lines that are
+# the same statement or record with other literals (SQL with other bind
+# values, access-log and trace lines with other ids and durations), and
+# whole blocks that repeat (a traceback logged again for every retry).
+# A line's *shape* is the line with its literals replaced: numbers, hex ids,
+# UUIDs -> "#"; for SQL also 'string literals' -> "?". Runs of same-shape
+# lines fold only when the line reads as a log record or a statement (a
+# timestamp, a log level or SQL) and has enough wording to be a template —
+# never a bare list of values. Repeated blocks need no such evidence: p
+# lines followed by p lines of the same shapes *are* repetition.
+_SHAPE_RUN_MIN = 3
+_SHAPE_BLOCK_MAX = 64          # longest block (lines) considered
+_SHAPE_BLOCK_SAVED_MIN = 3     # lines a block fold must save
+_SHAPE_GAIN = 4                # the marker may cost at most a quarter of the run
+_SHAPE_BUDGET = 64             # shape comparisons per line before giving up
+_SHAPE_TEMPLATE_WORDS = 3      # distinct words a foldable template needs
+_SHAPE_LITERAL_RE = re.compile(
+    r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"      # UUID
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[0-9a-f]{16,64}"                                       # hex id / digest
+    r"|0[xX][0-9a-fA-F]+"
+    r"|\d+(?:\.\d+)?(?:ms|µs|us|ns|s|px|%|kB|KB|KiB|MB|MiB|GB)?\b"
+    r")\b")                                              # number (+ unit)
+_SHAPE_SQL_RE = re.compile(
+    r"(?i)\binsert\s+into\b|\bupdate\s+\S+\s+set\b"
+    r"|\bdelete\s+from\b|\bunion\s+(?:all\s+)?select\b")
+_SHAPE_QUOTED_RE = re.compile(r"'(?:[^']|'')*'")              # SQL string literal
+
+
+def _is_sql(shape: str) -> bool:
+    """Does the line read as an SQL statement? "select … from" is two word
+    lookups on purpose: a pattern spanning from one to the other would
+    backtrack once per "select" on a line full of them."""
+    return ("select" in shape and "from" in shape) \
+        or _SHAPE_SQL_RE.search(shape) is not None
+_SHAPE_GATE_RE = re.compile(
+    r"(?i)^\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]|\d{2}:\d{2}:\d{2}"  # a timestamp first
+    r"|\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"           # asctime
+    r"|\d{1,2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2})"                # common log format
+    r"|\b(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|NOTICE|CRIT(?:ICAL)?|FATAL)\b"
+    r"|\[(?:trace|debug|info|warn(?:ing)?|error)\]")
+_SHAPE_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_Shape = Union[str, Tuple[str, str]]   # a line's shape; a marker's is its own
+
+
+def _line_shape(line: str) -> _Shape:
+    """The line with its literals replaced. ctxtrim's own markers get a
+    shape of their own that nothing else shares, so a fold never reaches
+    across an earlier one."""
+    if line.startswith("[ctxtrim "):
+        return ("marker", line)
+    shape = _SHAPE_LITERAL_RE.sub("#", line)
+    if "'" in shape and _is_sql(shape):
+        shape = _SHAPE_QUOTED_RE.sub("?", shape)      # 'string' is a bind value
+    return shape
+
+
+def _may_fold_run(line: str, shape: str) -> bool:
+    """May a run of lines of this shape fold? Only when the line reads as a
+    record or a statement — a timestamp, a log level, SQL — and carries
+    enough wording to be a template; never a bare list of values. Called
+    once per run that has formed, not per line."""
+    if not _is_sql(shape) and _SHAPE_GATE_RE.search(line) is None:
+        return False
+    return len(set(_SHAPE_WORD_RE.findall(shape))) >= _SHAPE_TEMPLATE_WORDS
+
+
+def _fold_shape_runs(lines: List[str], shapes: List[_Shape]
+                     ) -> Tuple[List[str], List[_Shape], int, int, int]:
+    """Consecutive lines of one shape that may fold -> first line + marker.
+    Returns (lines, their shapes, chars saved, folded lines, runs)."""
+    out: List[str] = []
+    out_shapes: List[_Shape] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        shape = shapes[i]
+        j = i + 1
+        if isinstance(shape, str):
+            while j < n and shapes[j] == shape:
+                j += 1
+        count = j - i
+        marker = _marker("similar", "x{} (lines {}-{}, only literals differ)"
+                         .format(count, i + 1, j))
+        run = sum(len(ln) + 1 for ln in lines[i:j])
+        gain = run - len(lines[i]) - 1 - len(marker) - 1
+        if count >= _SHAPE_RUN_MIN and _SHAPE_GAIN * gain >= run \
+                and _may_fold_run(lines[i], shape):
+            out.append(lines[i])
+            out.append(marker)
+            out_shapes.append(shape)
+            out_shapes.append(("marker", marker))
+            saved += gain
+            folded += count - 1
+            runs += 1
+        else:
+            out.extend(lines[i:j])   # a run not worth folding is skipped whole
+            out_shapes.extend(shapes[i:j])
+        i = j
+    return out, out_shapes, saved, folded, runs
+
+
+def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
+                       ) -> Tuple[List[str], int, int, int]:
+    """A block of p >= 2 lines followed by the same shapes again -> first
+    copy + marker. Returns (lines, chars saved, folded lines, folds). A
+    fixed comparison budget bounds the work on text whose shapes repeat
+    everywhere without ever repeating in sequence."""
+    n = len(lines)
+    if len(set(shapes)) == n:
+        return lines, 0, 0, 0     # nothing repeats: no block can
+    nxt = [n] * n                 # nxt[i]: the next line of the same shape
+    seen: Dict[_Shape, int] = {}
+    for i in range(n - 1, -1, -1):
+        nxt[i] = seen.get(shapes[i], n)
+        seen[shapes[i]] = i
+    out: List[str] = []
+    saved = folded = folds = 0
+    budget = _SHAPE_BUDGET * n
+    i = 0
+    while i < n:
+        hit = None
+        j = nxt[i]
+        while j < n and j - i <= _SHAPE_BLOCK_MAX and budget > 0:
+            p = j - i
+            reps = 0
+            if p >= 2:             # one line is a run, not a block (see above)
+                reps = 1
+                while budget > 0 and i + (reps + 1) * p <= n \
+                        and shapes[i + reps * p:i + (reps + 1) * p] == shapes[i:i + p]:
+                    budget -= p
+                    reps += 1
+            budget -= 1
+            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN:
+                hit = (p, reps)
+                break
+            j = nxt[j]
+        if hit is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        p, reps = hit
+        end = i + p * reps
+        marker = _marker("similar", "x{} (lines {}-{}: {}-line block, only "
+                         "literals differ)".format(reps, i + 1, end, p))
+        block = sum(len(ln) + 1 for ln in lines[i:i + p])
+        removed = sum(len(ln) + 1 for ln in lines[i + p:end])
+        gain = removed - len(marker) - 1
+        out.extend(lines[i:i + p])
+        if _SHAPE_GAIN * gain >= removed:
+            out.append(marker)
+            saved += gain
+            folded += end - i - p
+            folds += 1
+        i = end
+    return out, saved, folded, folds
+
+
+def _shape_dedupe(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    shapes = [_line_shape(ln) for ln in lines]
+    # runs first, blocks on what remains: a run left inside a kept block
+    # would be found again by the next pass
+    out, out_shapes, saved, folded, runs = _fold_shape_runs(lines, shapes)
+    out, saved_blocks, folded_blocks, folds = _fold_shape_blocks(out, out_shapes)
+    saved += saved_blocks
+    if saved == 0:
+        return lines, ""
+    done = []
+    if runs:
+        done.append("{} isomorphic line(s) in {} run(s)".format(folded, runs))
+    if folds:
+        done.append("{} line(s) of {} repeated block(s)".format(folded_blocks, folds))
+    return out, "folded " + ", ".join(done)
+
+
 # ---------------------------------------------------------------- profiles
 
 TEXT_STRATEGIES = {
     "ansi_strip": _ansi_strip,
+    "image_meta": _image_meta,
     "blob_placeholder": _blob_placeholder,
     "json_compact": _json_compact,
+    "xml_compact": _xml_compact,
+    "csv_trim": _csv_trim,
     "url_trim": _url_trim,
     "json_budget": _json_budget,
     "head_tail": _head_tail,
@@ -684,19 +1778,31 @@ LINE_STRATEGIES = {
     "stack_collapse": _stack_collapse,
     "test_collapse": _test_collapse,
     "diff_collapse": _diff_collapse,
+    "path_fold": _path_fold,
+    "hexdump_fold": _hexdump_fold,
+    "shape_dedupe": _shape_dedupe,
 }
 
 # "safe": lossless-ish only. "balanced": + content-aware collapse.
 # "tight": + budget cut. "auto": resolved by content sniffing (see compress).
+# The Batch 5 strategies sit behind the ones they follow: image_meta ahead
+# of blob_placeholder (it knows what a payload is), the markup/table/line
+# strategies after everything that ran before them — so what an older
+# strategy sees, and does, is exactly what it used to be.
 PROFILES: Dict[str, List[str]] = {
-    "safe": ["ansi_strip", "blob_placeholder", "json_compact",
+    "safe": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
              "log_dedupe", "ws_normalize"],
-    "balanced": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+    "balanced": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
+                 "xml_compact", "csv_trim", "url_trim",
                  "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
-                 "test_collapse", "diff_collapse"],
-    "tight": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+                 "test_collapse", "diff_collapse",
+                 "path_fold", "hexdump_fold", "shape_dedupe"],
+    "tight": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
+              "xml_compact", "csv_trim", "url_trim",
               "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
-              "test_collapse", "diff_collapse", "json_budget", "head_tail"],
+              "test_collapse", "diff_collapse",
+              "path_fold", "hexdump_fold", "shape_dedupe",
+              "json_budget", "head_tail"],
 }
 
 # strategies that compress_stream() applies (bounded memory, chunk-local)
@@ -729,7 +1835,8 @@ def resolve_profile(text: str, budget: Optional[int] = None) -> str:
 def explain_strategies(text: str, profile: str = "auto",
                        budget: Optional[int] = None,
                        mode: str = "pipeline",
-                       skip: Sequence[str] = ()) -> List[Dict[str, Any]]:
+                       skip: Sequence[str] = (),
+                       keep_empty: bool = False) -> List[Dict[str, Any]]:
     """Explain what each strategy does to *text*.
 
     mode="pipeline" (default): simulate the real compress() pipeline in
@@ -742,8 +1849,9 @@ def explain_strategies(text: str, profile: str = "auto",
     pristine original text (what --all shows; explicitly labelled as such
     by the CLI). profile="all" means every known strategy.
 
-    Each entry: strategy, kind (text|line), profiles it belongs to,
-    triggered, before/after char counts, note. Deterministic.
+    keep_empty replays the pipeline the way compress(..., keep_empty=True)
+    runs it. Each entry: strategy, kind (text|line), profiles it belongs
+    to, triggered, before/after char counts, note. Deterministic.
     """
     if mode not in ("pipeline", "independent"):
         raise ValueError("unknown mode: {} (pipeline|independent)".format(mode))
@@ -755,7 +1863,8 @@ def explain_strategies(text: str, profile: str = "auto",
     if mode == "pipeline":
         if profile == "all":
             raise ValueError("pipeline mode needs a concrete profile")
-        result, entries = _run_pipeline(text, profile, budget, skip=skip)
+        result, entries = _run_pipeline(text, profile, budget, skip=skip,
+                                        keep_empty=keep_empty)
         for e in entries:
             e["profiles"] = profile_of.get(e["strategy"], [])
         return entries
@@ -768,28 +1877,37 @@ def explain_strategies(text: str, profile: str = "auto",
         if profile not in PROFILES:
             raise ValueError("unknown profile: {}".format(profile))
         names = list(PROFILES[profile])
+
+    # Judge in LF space and report in the output space, exactly like the
+    # pipeline does: otherwise every line of a CRLF text ends with a CR that
+    # ws_normalize would "strip", and the sizes would not match shrink.
+    had_crlf = "\r\n" in text
+    if had_crlf:
+        text = text.replace("\r\n", "\n")
+
+    def size(lf_len: int, newlines: int) -> int:
+        return lf_len + newlines if had_crlf else lf_len
+
+    base = size(len(text), text.count("\n"))
     entries = []
     for name in names:
         kind = "line" if name in LINE_STRATEGIES else "text"
         fn = LINE_STRATEGIES.get(name) or TEXT_STRATEGIES[name]
-        ctx: Dict[str, Any] = {"budget": budget}
+        ctx: Dict[str, Any] = {"budget": budget, "keep_empty": keep_empty}
         if kind == "line":
-            lines = text.split("\n")
-            new_lines, note = fn(lines, ctx)
-            after = (sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                     if new_lines is not lines else len(text))
-            new_text = "\n".join(new_lines) if new_lines is not lines else text
+            source = text.split("\n")
+            new_lines, note = fn(source, ctx)
+            new_text = "\n".join(new_lines) if new_lines is not source else text
         else:
             new_text, note = fn(text, ctx)
-            after = len(new_text)
         triggered = new_text != text
         entries.append({
             "strategy": name,
             "kind": kind,
             "profiles": profile_of.get(name, []),
             "triggered": triggered,
-            "before": len(text),
-            "after": after if triggered else len(text),
+            "before": base,
+            "after": size(len(new_text), new_text.count("\n")) if triggered else base,
             "note": note if triggered else "",
         })
     return entries
@@ -838,8 +1956,16 @@ def estimate_tokens(text: str) -> int:
     return cjk + (rest + 3) // 4
 
 
+# Progress reporting for compress(): called with (strategy name, index of
+# the strategy in the profile, number of strategies) right before each one
+# runs. It never sees the text and cannot change the result.
+ProgressCallback = Callable[[str, int, int], None]
+
+
 def compress(text: str, budget: Optional[int] = None,
-             profile: str = "auto", skip: Sequence[str] = ()) -> CompressResult:
+             profile: str = "auto", skip: Sequence[str] = (),
+             keep_empty: bool = False,
+             progress: Optional[ProgressCallback] = None) -> CompressResult:
     """Shrink *text* deterministically.
 
     budget      : soft character budget; only the final (lossy) strategy may
@@ -850,15 +1976,22 @@ def compress(text: str, budget: Optional[int] = None,
                   (validated against TEXT_STRATEGIES / LINE_STRATEGIES).
                   Unknown names raise ValueError. Skipping every strategy in
                   the profile returns the text unchanged with no steps.
+    keep_empty  : keep JSON null / "" / [] / {} fields where they are (the
+                  default drops them) — for consumers that read the document
+                  against a fixed schema.
+    progress    : optional callback(strategy, index, total), invoked before
+                  each strategy runs. It never receives the text.
     """
     if budget is not None and budget <= 0:
         raise ValueError("budget must be a positive int")
-    result, _entries = _run_pipeline(text, profile, budget, skip)
+    result, _entries = _run_pipeline(text, profile, budget, skip,
+                                     keep_empty=keep_empty, progress=progress)
     return result
 
 
 def _run_pipeline(text: str, profile: str, budget: Optional[int],
-                  skip: Sequence[str] = ()
+                  skip: Sequence[str] = (), keep_empty: bool = False,
+                  progress: Optional[ProgressCallback] = None
                   ) -> Tuple[CompressResult, List[Dict[str, Any]]]:
     """The single compression pipeline shared by compress() and the `why`
     report — one implementation, so `why` can never drift from what shrink
@@ -873,23 +2006,42 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
 
     # CRLF-awareness: process in LF space, restore consistent CRLF at exit
     # so marker lines never mix line endings.
+    #
+    # Every reported size is in the *output* space (CRLF restored):
+    # original_chars, final_chars, both token estimates and the per-step
+    # trail all count the same bytes the caller receives. (They used to mix
+    # bases — original_chars counted the LF-normalized text, final_chars the
+    # CRLF one — so an untouched CRLF file reported a negative saving.)
+    raw = text
     had_crlf = "\r\n" in text
     if had_crlf:
         text = text.replace("\r\n", "\n")
 
-    ctx: Dict[str, Any] = {"budget": budget}
-    result = CompressResult(text=text, original_chars=len(text),
-                            est_tokens_in=estimate_tokens(text))
+    def size(lf_len: int, newlines: int) -> int:
+        """Length of an LF-space state as the caller will receive it."""
+        return lf_len + newlines if had_crlf else lf_len
+
+    ctx: Dict[str, Any] = {"budget": budget, "keep_empty": keep_empty}
+    result = CompressResult(text=text, original_chars=len(raw),
+                            est_tokens_in=estimate_tokens(raw))
     entries: List[Dict[str, Any]] = []
     lines: Optional[List[str]] = None
-    cur_len = len(text)
+    # the state as the caller will receive it: the input's own bytes until a
+    # strategy fires, the consistent-CRLF form afterwards
+    cur_size = len(raw)
 
-    for name in PROFILES[profile]:
+    names = PROFILES[profile]
+    for index, name in enumerate(names):
+        if progress is not None:
+            progress(name, index, len(names))
         kind = "line" if name in LINE_STRATEGIES else "text"
         rec: Dict[str, Any] = {"strategy": name, "kind": kind,
-                               "triggered": False, "before": cur_len,
-                               "after": cur_len, "note": ""}
+                               "triggered": False, "before": cur_size,
+                               "after": cur_size, "note": ""}
         if name not in skip_set:
+            new_len = new_nl = 0
+            note = ""
+            changed = False
             if kind == "line":
                 if lines is None:
                     lines = result.text.split("\n")
@@ -897,12 +2049,10 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
                 fn = LINE_STRATEGIES[name]
                 new_lines, note = fn(lines, ctx)
                 if new_lines is not lines and note:
+                    changed = True
                     new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                    result.steps.append(Step(strategy=name, before=cur_len,
-                                             after=new_len, note=note))
+                    new_nl = len(new_lines) - 1
                     lines = new_lines
-                    cur_len = new_len
-                    rec.update(triggered=True, after=new_len, note=note)
             else:
                 if lines is not None:
                     result.text = "\n".join(lines)
@@ -911,15 +2061,22 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
                 current = result.text
                 new_text, note = fn(current, ctx)
                 if new_text != current:
+                    changed = True
                     result.text = new_text
-                    result.steps.append(Step(strategy=name, before=cur_len,
-                                             after=len(new_text), note=note))
-                    cur_len = len(new_text)
-                    rec.update(triggered=True, after=len(new_text), note=note)
+                    new_len, new_nl = len(new_text), new_text.count("\n")
+            if changed:
+                cur_size = size(new_len, new_nl)
+                result.steps.append(Step(strategy=name, before=rec["before"],
+                                         after=cur_size, note=note))
+                rec.update(triggered=True, after=cur_size, note=note)
         entries.append(rec)
     if lines is not None:
         result.text = "\n".join(lines)
-    if had_crlf and result.text:
+    if not result.steps:
+        # nothing fired: hand back the caller's own bytes (a text mixing LF
+        # and CRLF is not "normalized" either — untouched means untouched)
+        result.text = raw
+    elif had_crlf and result.text:
         result.text = result.text.replace("\n", "\r\n")
     result.est_tokens_out = estimate_tokens(result.text)
     return result, entries

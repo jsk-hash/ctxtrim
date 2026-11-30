@@ -23,17 +23,23 @@ so callers can show an exact, per-rule trail.
 
 Strategies come in two kinds:
 
-* text-level: regex/parse over the whole text (ansi, blob, json, url, head_tail)
+* text-level: regex/parse over the whole text (ansi, image, blob, json, xml,
+  csv, url, head_tail)
 * line-level: share ONE split("\\n")/join per compress() run (dedupe, ws,
-  prefix, stack, test, diff) — the pipeline never re-splits between them.
+  prefix, stack, test, diff, path, hexdump, shape) — the pipeline never
+  re-splits between them.
 """
 
+import csv
 import hashlib
 import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Pattern, Sequence, Tuple
+from html.parser import HTMLParser
+from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
+                    Pattern, Sequence, Tuple, Union)
+from xml.parsers import expat
 
 # ---------------------------------------------------------------- data types
 
@@ -55,7 +61,13 @@ class Step:
 
 @dataclass
 class CompressResult:
-    """Result of a compress() run."""
+    """Result of a compress() run.
+
+    Every size (original_chars, final_chars, both token estimates, the
+    per-step trail) is counted on the same basis: the text as returned.
+    CRLF input gets its CRLF line endings back, and when no strategy fires
+    the input's own bytes come back unchanged — so an untouched input has
+    original_chars == final_chars and ratio == 0.0."""
 
     text: str
     original_chars: int
@@ -65,12 +77,13 @@ class CompressResult:
 
     @property
     def final_chars(self) -> int:
-        """Character count of the compressed output."""
+        """Character count of the compressed output, line endings included."""
         return len(self.text)
 
     @property
     def ratio(self) -> float:
-        """0.0 means nothing saved, 0.9 means 90% saved."""
+        """Fraction of characters saved: 0.0 means nothing saved, 0.9 means
+        90% saved. Exactly 0.0 whenever no strategy fired."""
         if self.original_chars == 0:
             return 0.0
         return 1.0 - self.final_chars / self.original_chars
@@ -165,11 +178,188 @@ def _ansi_strip(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     return out, "stripped {} ANSI escape sequence(s)".format(hits)
 
 
+# --- image meta: base64 images (data URIs, or a bare run of base64) become
+# one line of metadata. An inline screenshot is the largest thing a tool
+# output can carry, and its bytes are unusable to a text model either way —
+# what can be *read* is kept instead: the real format (sniffed from the
+# magic bytes; the declared MIME type is not trusted), the pixel size and an
+# identity digest of the payload.
+#
+# Only header windows are ever decoded, in pure Python and bounded (a few
+# dozen bytes per image, plus a walk over JPEG segment headers): the payload
+# itself is hashed as text and never decoded, which is why the package
+# carries no general base64 decoder.
+_B64_VALUES = {ch: i for i, ch in enumerate(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+
+# base64 spelling of each format's first bytes: the PNG signature, JPEG's
+# SOI + first marker byte, the GIF header, and RIFF (WebP is confirmed at
+# byte 8). A bare run of base64 must start with one of these to count.
+_IMAGE_B64_PREFIXES = ("iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR")
+_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}")
+_JPEG_SOF = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                       0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF))
+_JPEG_WALK_MAX = 147456     # bytes of segment headers to walk before giving up
+_JPEG_SEGMENTS_MAX = 256    # ... or this many segments
+
+_Window = Callable[[int, int], bytes]
+_ImageInfo = Tuple[str, Optional[int], Optional[int]]
+
+
+def _b64_window(payload: str, start: int, stop: int) -> bytes:
+    """Bytes [start, stop) of a base64 *payload*, decoded from the few 4-char
+    groups that cover them — so a window costs the same whatever the
+    payload's size. Shorter than asked for at the payload's end or at the
+    first character outside the alphabet (padding included)."""
+    first = start // 3
+    out = bytearray()
+    for group in range(first, -(-stop // 3)):
+        chars = payload[group * 4:group * 4 + 4]
+        if len(chars) < 4:
+            break
+        try:
+            packed = (_B64_VALUES[chars[0]] << 18) | (_B64_VALUES[chars[1]] << 12) \
+                | (_B64_VALUES[chars[2]] << 6) | _B64_VALUES[chars[3]]
+        except KeyError:
+            break
+        out += packed.to_bytes(3, "big")
+    skip = start - first * 3
+    return bytes(out[skip:skip + stop - start])
+
+
+def _jpeg_dims(window: _Window) -> Tuple[Optional[int], Optional[int]]:
+    """Walk JPEG segment headers up to SOF (the frame header that carries
+    the size); EXIF thumbnails and ICC profiles are skipped by length, never
+    decoded."""
+    pos = 2
+    for _ in range(_JPEG_SEGMENTS_MAX):
+        seg = window(pos, pos + 4)
+        if len(seg) < 2:
+            break
+        if seg[0] != 0xFF:
+            break
+        kind = seg[1]
+        if kind == 0xFF:                       # fill byte
+            pos += 1
+            continue
+        if kind == 0xD9 or kind == 0xDA:       # end of image / start of scan
+            break
+        if kind in (0xD8, 0x01) or 0xD0 <= kind <= 0xD7:   # standalone markers
+            pos += 2
+            continue
+        if len(seg) < 4:
+            break
+        seglen = (seg[2] << 8) | seg[3]
+        if seglen < 2:
+            break
+        if kind in _JPEG_SOF:
+            frame = window(pos + 4, pos + 9)   # precision, height, width
+            if len(frame) < 5:
+                break
+            return (int.from_bytes(frame[3:5], "big"),
+                    int.from_bytes(frame[1:3], "big"))
+        pos += 2 + seglen
+        if pos > _JPEG_WALK_MAX:
+            break
+    return None, None
+
+
+def _webp_dims(window: _Window) -> Tuple[Optional[int], Optional[int]]:
+    chunk = window(12, 16)
+    if chunk == b"VP8X":                       # extended: the canvas size
+        size = window(24, 30)
+        if len(size) == 6:
+            return (int.from_bytes(size[:3], "little") + 1,
+                    int.from_bytes(size[3:], "little") + 1)
+    elif chunk == b"VP8L":                     # lossless: 14-bit size - 1
+        bits = window(21, 25)
+        if len(bits) == 4:
+            value = int.from_bytes(bits, "little")
+            return ((value & 0x3FFF) + 1, ((value >> 14) & 0x3FFF) + 1)
+    elif chunk == b"VP8 ":                     # lossy: the frame header
+        frame = window(23, 30)
+        if len(frame) == 7 and frame[:3] == b"\x9d\x01\x2a":
+            return (int.from_bytes(frame[3:5], "little") & 0x3FFF,
+                    int.from_bytes(frame[5:7], "little") & 0x3FFF)
+    return None, None
+
+
+def _image_info(payload: str) -> Optional[_ImageInfo]:
+    """(format, width, height) read from the header of a base64 image, the
+    sizes None when the header does not carry them; None when the payload
+    does not start with a known image signature. The declared type of a data
+    URI is never consulted — the bytes decide."""
+    def window(start: int, stop: int) -> bytes:
+        return _b64_window(payload, start, stop)
+
+    head = window(0, 12)
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        size = window(16, 24)                  # IHDR: width then height, 32-bit
+        if len(size) == 8:
+            width = int.from_bytes(size[:4], "big")
+            height = int.from_bytes(size[4:], "big")
+            return ("png", width or None, height or None)
+        return ("png", None, None)
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        size = window(6, 10)                   # logical screen descriptor
+        if len(size) == 4:
+            return ("gif", int.from_bytes(size[:2], "little") or None,
+                    int.from_bytes(size[2:], "little") or None)
+        return ("gif", None, None)
+    if head[:4] == b"RIFF" and window(8, 12) == b"WEBP":
+        width, height = _webp_dims(window)
+        return ("webp", width, height)
+    if head[:2] == b"\xff\xd8":
+        return ("jpeg",) + _jpeg_dims(window)
+    return None
+
+
+def _image_marker(info: _ImageInfo, payload: str) -> str:
+    kind, width, height = info
+    size = "{}x{}".format(width, height) if width and height else "?x?"
+    padded = len(payload) - len(payload.rstrip("="))
+    nbytes = len(payload) // 4 * 3 - padded
+    return _marker("image", "{} {} {} bytes sha256={}".format(
+        kind, size, nbytes, _short_sha(payload)))
+
+
+def _image_meta(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    hits = 0
+    kinds: Counter = Counter()
+
+    def replace(payload: str, whole: str) -> str:
+        nonlocal hits
+        info = _image_info(payload)
+        if info is None:
+            return whole
+        marker = _image_marker(info, payload)
+        if len(marker) >= len(whole):
+            return whole                    # a tiny image: the marker would grow
+        hits += 1
+        kinds[info[0]] += 1
+        return marker
+
+    out = text
+    if "data:" in out:
+        out = _DATAURI_RE.sub(
+            lambda m: replace(m.group(1), m.group(0)), out)
+    if len(out) >= 1200 and any(prefix in out for prefix in _IMAGE_B64_PREFIXES):
+        out = _B64_RUN_RE.sub(
+            lambda m: replace(m.group(0), m.group(0)) if m.group(0).startswith(
+                _IMAGE_B64_PREFIXES) else m.group(0), out)
+    if hits == 0:
+        return text, ""
+    return out, "replaced {} image(s) with format/size/digest ({})".format(
+        hits, ", ".join("{} x{}".format(kind, n)
+                        for kind, n in sorted(kinds.items())))
+
+
 # --- blob placeholders: giant base64/hex/data-URI payloads -> digest line
 # threshold kept deliberately high (1200+) to avoid false positives on long
 # URLs / paths / repeated words; data URIs are distinctive at any length.
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}|[a-fA-F0-9]{1200,}")
-_DATAURI_RE = re.compile(r"data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_DATAURI_RE = re.compile(
+    r"data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)")
 
 
 def _blob_placeholder(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
@@ -216,21 +406,25 @@ def _compact_json(node: Any,
                   dup_counts: Optional[Counter] = None,
                   dup_seen: Optional[Dict[str, int]] = None,
                   array_keep: Optional[int] = None,
-                  value_truncate: Optional[int] = None) -> Tuple[Any, int]:
+                  value_truncate: Optional[int] = None,
+                  keep_empty: bool = False) -> Tuple[Any, int]:
     """Return (new_node, chars_saved). Deterministic; order preserved.
 
     array_keep / value_truncate override the default limits (used by the
-    budget-aware json_budget strategy to shrink progressively harder)."""
+    budget-aware json_budget strategy to shrink progressively harder).
+    keep_empty keeps null / "" / [] / {} fields where they are (for
+    consumers that read the document against a fixed schema)."""
     keep = _ARRAY_KEEP if array_keep is None else array_keep
     trunc = _VALUE_TRUNCATE if value_truncate is None else value_truncate
     saved = 0
     if isinstance(node, dict):
         out = {}
         for k, v in node.items():
-            if v is None or v == "" or v == [] or v == {}:
+            if not keep_empty and (v is None or v == "" or v == [] or v == {}):
                 saved += len(json.dumps({k: v}, ensure_ascii=False)) - 2
                 continue
-            nv, s = _compact_json(v, dup_counts, dup_seen, array_keep, value_truncate)
+            nv, s = _compact_json(v, dup_counts, dup_seen, array_keep,
+                                  value_truncate, keep_empty)
             saved += s
             out[k] = nv
         return out, saved
@@ -241,8 +435,10 @@ def _compact_json(node: Any,
             tail = node[-keep:]
             elided = len(node) - keep * 2
             seen: Dict[str, int] = {}
-            kept_head, s1 = _compact_json(head, counts, seen, array_keep, value_truncate)
-            kept_tail, s2 = _compact_json(tail, counts, seen, array_keep, value_truncate)
+            kept_head, s1 = _compact_json(head, counts, seen, array_keep,
+                                          value_truncate, keep_empty)
+            kept_tail, s2 = _compact_json(tail, counts, seen, array_keep,
+                                          value_truncate, keep_empty)
             saved += s1 + s2
             dropped = json.dumps(node, ensure_ascii=False)
             marker_list = [{"ctxtrim_elided": elided}]
@@ -252,7 +448,8 @@ def _compact_json(node: Any,
         seen: Dict[str, int] = {}
         out_items = []
         for item in node:
-            ni, s = _compact_json(item, counts, seen, array_keep, value_truncate)
+            ni, s = _compact_json(item, counts, seen, array_keep,
+                                  value_truncate, keep_empty)
             saved += s
             out_items.append(ni)
         return out_items, saved
@@ -287,7 +484,7 @@ def _parse_maybe(v: str) -> Optional[Any]:
         return None
 
 
-def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
+def _compact_ndjson(text: str, keep_empty: bool = False) -> Optional[Tuple[str, int, int]]:
     """Compact NDJSON (one JSON value per line). Returns
     (out_text, lines_compacted, total_lines) or None when the text is not
     NDJSON-ish (>=3 non-blank lines, >=80% parse as JSON)."""
@@ -308,7 +505,7 @@ def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
         if node is None:
             out_lines.append(lines[i])
             continue
-        compact, saved = _compact_json(node, counts, seen)
+        compact, saved = _compact_json(node, counts, seen, keep_empty=keep_empty)
         if saved <= 0:
             out_lines.append(lines[i])
             continue
@@ -320,7 +517,12 @@ def _compact_ndjson(text: str) -> Optional[Tuple[str, int, int]]:
     return "\n".join(out_lines), compacted, len(good)
 
 
+_JSON_COMPACT_NOTE = "JSON compacted (empty fields dropped, arrays/values trimmed)"
+_JSON_COMPACT_KEPT_NOTE = "JSON compacted (empty fields kept, arrays/values trimmed)"
+
+
 def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    keep_empty = bool(ctx.get("keep_empty"))
     stripped = text.strip()
     if stripped[:1] in ("{", "["):
         try:
@@ -331,15 +533,15 @@ def _json_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             return text, ""  # absurdly deep nesting: leave it alone
         if node is not None:
             try:
-                compact, saved = _compact_json(node)
+                compact, saved = _compact_json(node, keep_empty=keep_empty)
             except RecursionError:
                 return text, ""
             if saved > 0:
                 out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
-                return out, "JSON compacted (empty fields dropped, arrays/values trimmed)"
+                return out, _JSON_COMPACT_KEPT_NOTE if keep_empty else _JSON_COMPACT_NOTE
             return text, ""
     try:
-        nd = _compact_ndjson(text)
+        nd = _compact_ndjson(text, keep_empty=keep_empty)
     except RecursionError:
         return text, ""
     if nd is not None:
@@ -370,7 +572,8 @@ def _json_budget(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     for keep, trunc in _JSON_BUDGET_LEVELS:
         try:
             compact, _saved = _compact_json(node, array_keep=keep,
-                                            value_truncate=trunc)
+                                            value_truncate=trunc,
+                                            keep_empty=bool(ctx.get("keep_empty")))
             out = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         except RecursionError:
             return text, ""
@@ -379,6 +582,564 @@ def _json_budget(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
                          "(still valid JSON, arrays {}+{}, values {} chars)".format(
                              keep, keep, trunc))
     return text, ""  # head_tail remains the last-resort byte cut
+
+
+# --- XML / HTML compaction. For a document that parses — well-formed XML
+# (expat), or HTML whose tags are balanced, void elements aside
+# (html.parser) — three transforms:
+#   * comments are dropped (ctxtrim's own marker comments stay);
+#   * whitespace-only text between elements is removed where the parent
+#     holds elements only: never in mixed content, never under
+#     xml:space="preserve" or inside <pre>-like elements, and in (X)HTML
+#     never around inline elements, where that space is rendered;
+#   * a run of same-tag siblings longer than 2*KEEP keeps its first and
+#     last KEEP elements; the middle gives way to one marker comment.
+# Everything else is the input, byte for byte: the document is edited by
+# cutting out whole spans and never re-serialised, so namespace prefixes,
+# attribute quoting, entity and CDATA spelling all survive. The result is
+# parsed again before it is returned; on any doubt the input comes back.
+_XML_SIBLING_KEEP = 10
+_XML_MAX_CHARS = 8 * 1024 * 1024
+_XML_MAX_ELEMENTS = 300000     # more, and the per-element bookkeeping costs more than it saves
+_XML_PRESERVE_TAGS = frozenset(("pre", "textarea", "listing", "xmp", "plaintext"))
+# (X)HTML phrasing content: whitespace next to it is rendered, and a run of
+# it is prose, not records — neither is touched
+_HTML_INLINE = frozenset((
+    "a", "abbr", "audio", "b", "bdi", "bdo", "button", "cite", "code",
+    "data", "dfn", "em", "embed", "i", "iframe", "img", "input", "kbd",
+    "label", "map", "mark", "math", "meter", "noscript", "object", "output",
+    "picture", "progress", "q", "rp", "rt", "ruby", "s", "samp", "select",
+    "small", "span", "strong", "sub", "sup", "svg", "template", "time", "u",
+    "var", "video"))
+_HTML_VOID = frozenset((
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame",
+    "hr", "img", "input", "keygen", "link", "meta", "param", "source",
+    "track", "wbr"))
+_XML_ENTITY_DECL = "<!ENTITY"      # a document that defines entities is left alone
+
+
+def _is_inline(name: str, inline_aware: bool) -> bool:
+    """Is *name* a phrasing element whose neighbouring whitespace is
+    rendered? Only asked of (X)HTML."""
+    return inline_aware and name.rsplit(":", 1)[-1].lower() in _HTML_INLINE
+_XML_MARKER_PREFIX = "[ctxtrim "
+_HTML_COMMENT_CLOSE = re.compile(r"--\s*>")   # html.parser's comment terminator
+_XML_END_TAG_OK = (">", " ", "\t", "\r", "\n")
+
+_Markup = Tuple[Any, List["_XmlNode"], List["_XmlNode"], List[Tuple[int, int]]]
+
+
+class _XmlNode:
+    """One element located in the source: where its tags are, its element
+    children and the comments between them (document order), whether
+    whitespace is preserved inside it, and how many elements its subtree
+    holds (filled in before editing)."""
+
+    __slots__ = ("name", "open_start", "open_end", "close_start", "close_end",
+                 "empty", "parent", "children", "comments", "preserve", "size")
+
+    def __init__(self, name: str, open_start: int, open_end: int,
+                 parent: Optional["_XmlNode"], preserve: bool) -> None:
+        self.name = name
+        self.open_start = open_start
+        self.open_end = open_end
+        self.close_start = -1        # set when the end tag is located
+        self.close_end = -1
+        self.empty = False
+        self.parent = parent
+        self.children: List["_XmlNode"] = []
+        self.comments: List[Tuple[int, int]] = []
+        self.preserve = preserve
+        self.size = 1
+
+
+class _MarkupAbort(Exception):
+    """A sanity check on a reported position or on the tag balance failed:
+    leave the document exactly as it is."""
+
+
+def _markup_like(text: str) -> bool:
+    """Cheap gate: does the text begin like a markup document — an XML
+    declaration or processing instruction, a <!DOCTYPE / <!--, or a tag?"""
+    head = text[:64].lstrip("\ufeff \t\r\n")
+    return head[:1] == "<" and (head[1:2].isalpha() or head[1:2] in "!?")
+
+
+def _node_preserve(name: str, attrs: Dict[str, Any],
+                   parent: Optional[_XmlNode]) -> bool:
+    """Whether whitespace inside the element must survive: inherited, set
+    by <pre>-like tags, or decided by xml:space on this very element."""
+    preserve = parent.preserve if parent is not None else False
+    if name.lower() in _XML_PRESERVE_TAGS:
+        preserve = True
+    if "xml:space" in attrs:
+        preserve = attrs["xml:space"] == "preserve"
+    return preserve
+
+
+def _open_node(name: str, start: int, end: int, empty: bool,
+               attrs: Dict[str, Any], stack: List[_XmlNode],
+               roots: List[_XmlNode], elements: List[_XmlNode]) -> None:
+    """Register an element whose start tag spans [start, end) and open it
+    (an empty element never opens: it has no end tag to wait for). Too many
+    elements abort the collection: the document is left as it is."""
+    if len(elements) >= _XML_MAX_ELEMENTS:
+        raise _MarkupAbort()
+    parent = stack[-1] if stack else None
+    node = _XmlNode(name, start, end, parent,
+                    _node_preserve(name, attrs, parent))
+    node.empty = empty
+    if empty:                      # <a/> has no end tag of its own
+        node.close_start = node.close_end = end
+    elements.append(node)
+    (parent.children if parent is not None else roots).append(node)
+    if not empty:
+        stack.append(node)
+
+
+def _xml_tag_end(data: bytes, start: int) -> int:
+    """Index just past the '>' closing the tag that begins at *start*
+    (quote-aware: a '>' inside an attribute value does not close it)."""
+    quote = 0
+    i = start + 1
+    n = len(data)
+    while i < n:
+        c = data[i]
+        if quote:
+            if c == quote:
+                quote = 0
+        elif c == 0x22 or c == 0x27:       # " or '
+            quote = c
+        elif c == 0x3E:                    # >
+            return i + 1
+        i += 1
+    return -1
+
+
+def _collect_xml(text: str) -> Optional[_Markup]:
+    """Parse *text* as XML with expat and locate every element and comment
+    in its UTF-8 bytes. None unless the text is one well-formed document
+    and every reported position passes its sanity check. External DTDs are
+    never fetched: the document is only cut up, in memory."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    elements: List[_XmlNode] = []
+    roots: List[_XmlNode] = []
+    comments: List[Tuple[int, int]] = []
+    stack: List[_XmlNode] = []
+
+    def start(name: str, attrs: Dict[str, str]) -> None:
+        i = parser.CurrentByteIndex
+        if not 0 <= i < len(data) or data[i] != 0x3C:        # <
+            raise _MarkupAbort()
+        end = _xml_tag_end(data, i)
+        if end < 0:
+            raise _MarkupAbort()
+        _open_node(name, i, end, data[end - 2:end] == b"/", attrs,
+                   stack, roots, elements)
+
+    def end(name: str) -> None:
+        node = stack.pop()
+        i = parser.CurrentByteIndex
+        raw = name.encode("utf-8")
+        after = i + 2 + len(raw)
+        # the end tag expat reports must be this element's, where it says
+        if data[i:after] != b"</" + raw \
+                or data[after:after + 1] not in (b">", b" ", b"\t", b"\r", b"\n"):
+            raise _MarkupAbort()
+        close = data.find(b">", i)
+        if close < 0:
+            raise _MarkupAbort()
+        node.close_start, node.close_end = i, close + 1
+
+    def comment(_body: str) -> None:
+        i = parser.CurrentByteIndex
+        if data[i:i + 4] != b"<!--":
+            raise _MarkupAbort()
+        close = data.find(b"-->", i + 4)
+        if close < 0:
+            raise _MarkupAbort()
+        (stack[-1].comments if stack else comments).append((i, close + 3))
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CommentHandler = comment
+    try:
+        parser.Parse(text, True)
+    except Exception:            # not well-formed, or a sanity check failed
+        return None
+    return (data, roots, elements, comments) if not stack else None
+
+
+class _HtmlCollector(HTMLParser):
+    """Locate the elements and comments of an HTML document. html.parser
+    accepts any tag soup, so balance is checked here: an end tag must close
+    the innermost open element and nothing may stay open at the end (void
+    elements never open). A document that fails — one with omitted </p>,
+    </li>, ... end tags — is not touched at all."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.text = text
+        self.elements: List[_XmlNode] = []
+        self.roots: List[_XmlNode] = []
+        self.comments: List[Tuple[int, int]] = []
+        self.stack: List[_XmlNode] = []
+        self._line_starts: Optional[List[int]] = None
+
+    def _offset(self) -> int:
+        """Absolute index of the construct being reported (getpos() counts
+        lines and characters within a line)."""
+        line, column = self.getpos()
+        if self._line_starts is None:
+            self._line_starts = [0] + [m.end() for m in re.finditer("\n", self.text)]
+        return self._line_starts[line - 1] + column
+
+    def _start(self, tag: str, attrs: List[Tuple[str, Optional[str]]],
+               empty: bool) -> None:
+        start = self._offset()
+        raw = self.get_starttag_text() or ""
+        if not self.text.startswith(raw, start):
+            raise _MarkupAbort()
+        _open_node(tag, start, start + len(raw), empty, dict(attrs),
+                   self.stack, self.roots, self.elements)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._start(tag, attrs, tag in _HTML_VOID)
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._start(tag, attrs, True)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.stack or self.stack[-1].name != tag:
+            raise _MarkupAbort()
+        node = self.stack.pop()
+        start = self._offset()
+        close = self.text.find(">", start)
+        if close < 0 or not re.match(r"</\s*" + re.escape(tag) + r"\s*>",
+                                     self.text[start:close + 1]):
+            raise _MarkupAbort()
+        node.close_start, node.close_end = start, close + 1
+
+    def handle_comment(self, data: str) -> None:
+        start = self._offset()
+        close = _HTML_COMMENT_CLOSE.search(self.text, start + 4)
+        if not self.text.startswith("<!--", start) or close is None:
+            raise _MarkupAbort()     # a bogus comment (<!foo>, <?foo?>): not ours to cut
+        (self.stack[-1].comments if self.stack else self.comments).append(
+            (start, close.end()))
+
+
+def _collect_html(text: str) -> Optional[_Markup]:
+    """Locate every element and comment of a tag-balanced HTML document
+    (see _HtmlCollector); None when the tags do not balance."""
+    collector = _HtmlCollector(text)
+    try:
+        collector.feed(text)
+        collector.close()
+    except Exception:            # tags do not balance, or a sanity check failed
+        return None
+    return (text, collector.roots, collector.elements, collector.comments) \
+        if not collector.stack else None
+
+
+def _all_comments(elements: List[_XmlNode],
+                  top: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Every comment of the document — the ones outside the root plus the
+    ones inside elements (each element holds its own) — in document order."""
+    return sorted(top + [c for node in elements for c in node.comments])
+
+
+def _elision_marker(seq: Any, count: int, tag: str) -> Any:
+    """The one marker standing in for *count* elided <tag> siblings, in the
+    document's own encoding (bytes or str). A tag written with "--" cannot
+    live inside a comment; its runs of dashes are folded."""
+    text = "<!-- [ctxtrim xml {} <{}> elided] -->".format(
+        count, re.sub(r"-{2,}", "-", tag))
+    return text.encode("utf-8") if isinstance(seq, bytes) else text
+
+
+def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
+                    comments: List[Tuple[int, int]], inline_aware: bool
+                    ) -> Optional[Tuple[Any, Dict[str, Any]]]:
+    """Cut the edits out of *seq* (UTF-8 bytes for XML, str for HTML) and
+    return (new_seq, what was done), or None when there is nothing to do.
+    *comments* are the comments outside the root; the rest hang off their
+    elements."""
+    edits: List[Tuple[int, int, Any]] = []     # (start, end, replacement; None = cut)
+    marker_prefix = _XML_MARKER_PREFIX.encode("utf-8") \
+        if isinstance(seq, bytes) else _XML_MARKER_PREFIX
+    dropped = 0
+    for s, e in _all_comments(elements, comments):   # wherever they are
+        if not seq[s + 4:e].strip().startswith(marker_prefix):
+            edits.append((s, e, None))
+            dropped += 1
+
+    for node in elements:                      # subtree sizes, children first
+        if node.parent is not None:
+            node.parent.size += node.size
+    keep = _XML_SIBLING_KEEP
+    elided = runs = gaps = 0
+    tags: Counter = Counter()
+    for node in elements:
+        kids = node.children
+        if not kids:
+            continue
+        # Element-only content = nothing but whitespace (comments aside)
+        # between the child elements, from the open tag to the close tag.
+        # Each span is (start, end, inline?): None for a comment.
+        spans = sorted([(k.open_start, k.close_end, _is_inline(k.name, inline_aware))
+                        for k in kids]
+                       + [(s, e, None) for s, e in node.comments])
+        pos = node.open_end
+        elements_only = True
+        for s, e, _inline in spans:
+            if seq[pos:s].strip():
+                elements_only = False
+                break
+            pos = e
+        if not elements_only or node.preserve or seq[pos:node.close_start].strip():
+            continue             # mixed content or preserve: nothing is touched
+        # In (X)HTML the whitespace between two inline elements is rendered
+        # (a space); everywhere else in element-only content it is not. So a
+        # gap is dropped unless inline elements sit on both of its sides —
+        # comments do not count, they are on their way out.
+        upcoming = [False] * len(spans)      # inline? of the next element
+        flag = False
+        for idx in range(len(spans) - 1, -1, -1):
+            upcoming[idx] = flag
+            if spans[idx][2] is not None:
+                flag = spans[idx][2]
+        pos = node.open_end
+        prev_inline = False
+        for idx, (s, e, is_inline) in enumerate(spans):
+            if s > pos and not (prev_inline and upcoming[idx]):
+                edits.append((pos, s, None))
+                gaps += 1
+            pos = e
+            if is_inline is not None:
+                prev_inline = is_inline
+        if node.close_start > pos:
+            edits.append((pos, node.close_start, None))
+            gaps += 1
+        i = 0
+        while i < len(kids):     # runs of same-tag siblings keep head and tail
+            j = i + 1
+            while j < len(kids) and kids[j].name == kids[i].name:
+                j += 1
+            tag = kids[i].name
+            if j - i > 2 * keep and not _is_inline(tag, inline_aware):
+                first, last = kids[i + keep], kids[j - keep - 1]
+                edits.append((first.open_start, last.close_end, None))
+                edits.append((first.open_start, first.open_start,
+                              _elision_marker(seq, j - i - 2 * keep, tag)))
+                elided += sum(k.size for k in kids[i + keep:j - keep])
+                runs += 1
+                tags[tag] += j - i - 2 * keep
+            i = j
+    if not edits:
+        return None
+    # at one start, an insertion goes first so its marker lands ahead of the
+    # cut it belongs to; anything inside a cut already taken is gone with it
+    edits.sort(key=lambda e: (e[0], e[1] - e[0]))
+    out: List[Any] = []
+    pos = cut_end = 0
+    for s, e, repl in edits:
+        if s < cut_end:
+            if e <= cut_end:
+                continue
+            return None          # partially overlapping spans: refuse
+        out.append(seq[pos:s])
+        if repl is not None:
+            out.append(repl)
+        pos = cut_end = e
+    out.append(seq[pos:])
+    return seq[:0].join(out), {"dropped": dropped, "elided": elided,
+                               "runs": runs, "gaps": gaps, "tags": tags}
+
+
+def _xml_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    """Compact a whole XML document, or HTML whose tags balance; anything
+    else (a fragment, a log with markup in it, tag soup, a document that
+    defines entities) comes back unchanged."""
+    if len(text) > _XML_MAX_CHARS or _XML_ENTITY_DECL in text \
+            or not _markup_like(text):
+        return text, ""
+    markup = _collect_xml(text)
+    is_html = False
+    if markup is None:
+        markup = _collect_html(text)
+        if markup is None:
+            return text, ""
+        is_html = True
+    seq, roots, elements, comments = markup
+    # (X)HTML renders the whitespace next to inline elements
+    inline_aware = is_html or any(
+        r.name.rsplit(":", 1)[-1].lower() == "html" for r in roots)
+    done = _compact_markup(seq, roots, elements, comments, inline_aware)
+    if done is None:
+        return text, ""
+    new, info = done
+    new_text = new.decode("utf-8") if isinstance(new, bytes) else new
+    if new_text == text:
+        return text, ""
+    # the compacted document must parse again, with exactly the elements
+    # that were not elided and no comment left but ctxtrim's markers
+    check = _collect_html(new_text) if is_html else _collect_xml(new_text)
+    if check is None \
+            or [r.name for r in check[1]] != [r.name for r in roots] \
+            or len(check[2]) != len(elements) - info["elided"] \
+            or len(_all_comments(check[2], check[3])) \
+            != len(_all_comments(elements, comments)) - info["dropped"] + info["runs"]:
+        return text, ""
+    parts = []
+    if info["dropped"]:
+        parts.append("{} comment(s) dropped".format(info["dropped"]))
+    if info["elided"]:
+        tags = info["tags"]
+        if len(tags) == 1:
+            tag, count = next(iter(tags.items()))
+            parts.append("{} <{}> element(s) elided".format(count, tag))
+        else:
+            parts.append("{} sibling element(s) elided in {} run(s)".format(
+                info["elided"], info["runs"]))
+    if info["gaps"]:
+        parts.append("whitespace between elements removed")
+    return new_text, "{} compacted ({})".format(
+        "HTML" if is_html else "XML", ", ".join(parts))
+
+
+# --- CSV / TSV column trim. A table whose rows all have the same number of
+# fields loses two things a reader never needed: columns that are empty in
+# every row, and the space padding of pretty-printed output — but only
+# padding that really aligns (cells of equal width, or flush-left cells with
+# ragged ends): prose with commas has neither, so it is left alone. Quoted
+# cells are kept exactly as written, and the result is parsed again with
+# the csv module against the input before it is accepted.
+_CSV_MIN_ROWS = 3
+_CSV_MAX_FIELD = 512          # a longer cell means this is not a table
+_CSV_DELIMS = ("\t", ",")     # TSV wins when both would parse
+_CSV_PAD = " \t"
+_CsvField = Tuple[str, bool]  # (raw field text, was quoted)
+
+
+def _csv_split(line: str, delim: str) -> Optional[List[_CsvField]]:
+    """The raw fields of one record, each with a quote-aware "was quoted"
+    flag. None when a quoted field is still open at the end of the line (the
+    record continues on the next line: not a single-line table)."""
+    fields: List[_CsvField] = []
+    i = 0
+    while True:
+        quoted = line.startswith('"', i)
+        j = i
+        if quoted:
+            k = i + 1
+            while True:
+                k = line.find('"', k)
+                if k < 0:
+                    return None
+                if line.startswith('""', k):     # an escaped quote
+                    k += 2
+                    continue
+                break
+            j = k + 1
+        k = line.find(delim, j)
+        fields.append((line[i:k if k >= 0 else len(line)], quoted))
+        if k < 0:
+            return fields
+        i = k + 1
+
+
+def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
+    lines = text.split("\n")
+    first, last = 0, len(lines) - 1
+    while first <= last and not lines[first].strip():
+        first += 1
+    while last >= first and not lines[last].strip():
+        last -= 1
+    if last - first + 1 < _CSV_MIN_ROWS:
+        return text, ""
+    rows = lines[first:last + 1]
+    if any(not row.strip() for row in rows):
+        return text, ""           # a blank line inside: not one plain table
+    for delim in _CSV_DELIMS:
+        if any(delim not in row for row in rows):
+            continue
+        if len({row.count(delim) for row in rows}) == 1:
+            break
+    else:
+        return text, ""
+    fields: List[List[_CsvField]] = []
+    for row in rows:
+        split = _csv_split(row, delim)
+        if split is None or max(len(f) for f, _ in split) > _CSV_MAX_FIELD:
+            return text, ""
+        fields.append(split)
+    ncols = len(fields[0])
+    if ncols < 2 or any(len(f) != ncols for f in fields):
+        return text, ""
+    try:
+        values = list(csv.reader(rows, delimiter=delim))
+    except csv.Error:
+        return text, ""
+    if len(values) != len(rows) or any(len(v) != ncols for v in values):
+        return text, ""
+    empty = [all(not v[c].strip() for v in values) for c in range(ncols)]
+    if all(empty):
+        return text, ""
+    trim = [_csv_column_padded([f[c] for f in fields]) for c in range(ncols)]
+    keep = [c for c in range(ncols) if not empty[c]]
+    out_rows = [delim.join(
+        f[c][0].strip(_CSV_PAD) if trim[c] and not f[c][1] else f[c][0]
+        for c in keep) for f in fields]
+    # the promise: every non-empty value still parses to what it was (minus
+    # the padding of unquoted cells in a padded column)
+    try:
+        check = list(csv.reader(out_rows, delimiter=delim))
+    except csv.Error:
+        return text, ""
+    for r, got in enumerate(check):
+        if len(got) != len(keep):
+            return text, ""
+        for k, c in enumerate(keep):
+            want = values[r][c]
+            if got[k] != want and not (
+                    trim[c] and not fields[r][c][1]
+                    and got[k] == want.strip(_CSV_PAD)):
+                return text, ""
+    out = "\n".join(lines[:first] + out_rows + lines[last + 1:])
+    if out == text:
+        return text, ""
+    done = []
+    if len(keep) < ncols:
+        done.append("{} all-empty column(s) dropped".format(ncols - len(keep)))
+    if any(trim):
+        done.append("padding trimmed in {} column(s)".format(sum(trim)))
+    return out, "{} table trimmed ({})".format(
+        "TSV" if delim == "\t" else "CSV", ", ".join(done))
+
+
+def _csv_column_padded(cells: List[_CsvField]) -> bool:
+    """Do the unquoted, non-empty cells of one column line up — equal total
+    width, or flush-left with ragged ends — with contents of different
+    lengths? That is alignment padding. Uniform spacing (one space after
+    every comma) and cells that merely happen to be as long as each other
+    are not, and are kept."""
+    live = [raw for raw, quoted in cells
+            if not quoted and raw.strip(_CSV_PAD)]
+    if len(live) < 2:
+        return False
+    contents = {len(raw.strip(_CSV_PAD)) for raw in live}
+    if len(contents) == 1:
+        return False
+    widths = {len(raw) for raw in live}
+    leads = {len(raw) - len(raw.lstrip(_CSV_PAD)) for raw in live}
+    trails = {len(raw) - len(raw.rstrip(_CSV_PAD)) for raw in live}
+    return len(widths) == 1 or (leads == {0} and len(trails) > 1)
 
 
 # --- URL tracking-parameter strip: only long URLs (>=80 chars) that carry
@@ -682,12 +1443,345 @@ def _diff_collapse(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], st
     return out, "collapsed {} unchanged diff context line(s)".format(saved)
 
 
+# --- path fold: a run of diagnostic lines that each begin with a file path
+# and a position — "path:line:col" (gcc, pylint, mypy, go), "path(line,col)"
+# (tsc, dotnet), optionally indented or behind cargo's "--> " — gives up
+# their common directory, which is written once. Every line keeps its file
+# name and position, so each "file:line" is the prefix plus what the line
+# still shows.
+_PATH_FOLD_MIN_PREFIX = 24
+_PATH_FOLD_MIN_LINES = 4
+# A path is either free of whitespace (the common case: it fails at the
+# first space, so an ordinary line costs a handful of steps) or a Windows
+# drive path, where spaces in user and project directories are everyday.
+# Either way it must hold a separator — a path without one folds nothing.
+# Written to backtrack linearly: what precedes the separator cannot contain
+# one, so there is a single way to reach it (a pattern like "a/a/a/…" must
+# not cost quadratic time).
+_PATH_CHARS = "[^\\s\"'<>|`\\[\\](){},;=/\\]"   # before the first separator
+_PATH_REST = "[^\\s\"'<>|`\\[\\](){},;=]"
+_PATH_LINE_RE = re.compile(
+    r"^(?P<lead>[ \t]*(?:-{1,2}>[ \t]*)?)"                  # indentation, "--> "
+    r"(?P<path>" + _PATH_CHARS + "*[/\\]" + _PATH_REST + "*"
+    r"|[A-Za-z]:\\(?:" + _PATH_REST + "| (?! ))*?)"
+    r"(?::(?P<line>\d{1,7})(?::(?P<col>\d{1,6}))?"          # :line[:col]
+    r"|\((?P<line2>\d{1,7})(?:,(?P<col2>\d{1,6}))?\))"      # (line,col)
+    r"(?=$|[:;)\s])")
+
+
+def _dir_prefix(a: str, b: str) -> str:
+    """The directory paths *a* and *b* share: their common prefix cut back
+    to (and keeping) its last separator — "" when that is shorter than a
+    separator."""
+    n = 0
+    limit = min(len(a), len(b))
+    while n < limit and a[n] == b[n]:
+        n += 1
+    cut = max(a.rfind("/", 0, n), a.rfind("\\", 0, n))
+    return a[:cut + 1]
+
+
+def _path_fold(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    found = list(map(_PATH_LINE_RE.match, lines))
+    if not any(found):
+        return lines, ""
+    out: List[str] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        m = found[i]
+        if m is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        prefix, start = m.group("path"), i
+        j = i + 1
+        while j < n:               # extend while the shared directory holds
+            nxt = found[j]
+            if nxt is None:
+                break
+            shared = _dir_prefix(prefix, nxt.group("path"))
+            if len(shared) < _PATH_FOLD_MIN_PREFIX:
+                break
+            prefix = shared
+            j += 1
+        count = j - start
+        marker = _marker("path", "{} line(s) below are relative to {}"
+                         .format(count, prefix))
+        if count >= _PATH_FOLD_MIN_LINES \
+                and len(prefix) * count > len(marker) + 1:
+            out.append(marker)
+            for k in range(start, j):
+                at = found[k].start("path")
+                out.append(lines[k][:at] + lines[k][at + len(prefix):])
+            saved += len(prefix) * count - len(marker) - 1
+            folded += count
+            runs += 1
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    if saved == 0:
+        return lines, ""
+    return out, "folded a common path prefix from {} line(s) in {} run(s)".format(
+        folded, runs)
+
+
+# --- hexdump fold: the lines of a hex dump differ only in their offset, so
+# log_dedupe (identical lines) never sees a run of them. Here a run of
+# consecutive dump lines with the same bytes — and offsets advancing by a
+# constant stride — keeps its first line and one marker carrying the count
+# and the offset range. xxd, hexdump -C and od -tx1 layouts all fit.
+_HEXDUMP_MIN_BYTES = 8          # groups of hex digits on a dump line, at least
+_HEXDUMP_RE = re.compile(
+    r"^[ \t]*(?P<off>(?:0x)?[0-9a-fA-F]{4,16}):?[ \t]+"
+    r"(?P<data>(?:[0-9a-fA-F]{2}(?:[0-9a-fA-F]{2})?[ \t]+){%d,}"
+    r"[0-9a-fA-F]{2}(?:[0-9a-fA-F]{2})?(?P<rest>[ \t].*)?)$"
+    % (_HEXDUMP_MIN_BYTES - 1))
+_HEXDUMP_WS_RE = re.compile(r"[ \t]+")
+
+_HexdumpLine = Tuple[str, int, str]   # (bytes key, offset value, offset text)
+
+
+def _hexdump_parts(line: str) -> Optional[_HexdumpLine]:
+    """(bytes key, offset value, offset text) of a hex dump line, or None
+    for any other line. The offset is left out of the bytes key so equal
+    bytes compare equal whatever the dump's spacing."""
+    m = _HEXDUMP_RE.match(line)
+    if m is None:
+        return None
+    return (_HEXDUMP_WS_RE.sub(" ", m.group("data") + (m.group("rest") or "")),
+            int(m.group("off"), 16), m.group("off"))
+
+
+def _hexdump_fold(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    parts = [_hexdump_parts(ln) for ln in lines]
+    if not any(parts):
+        return lines, ""
+    out: List[str] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        p = parts[i]
+        if p is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        key, _value, off_text = p
+        stride = None
+        j = i + 1
+        while j < n:
+            q = parts[j]
+            if q is None or q[0] != key:
+                break
+            step = q[1] - parts[j - 1][1]
+            if step <= 0 or (stride is not None and step != stride):
+                break          # offsets must advance evenly: the range is honest
+            stride = step
+            j += 1
+        count = j - i
+        marker = _marker("hexdump", "x{} (offsets {}-{})".format(
+            count, off_text, parts[j - 1][2]))
+        if count >= 3 and (count - 1) * len(lines[i]) > len(marker) + 1:
+            out.append(lines[i])
+            out.append(marker)
+            saved += (count - 1) * (len(lines[i]) + 1) - len(marker) - 1
+            folded += count - 1
+            runs += 1
+            i = j
+        else:
+            out.extend(lines[i:j])     # a run not worth folding is kept whole
+            i = j
+    if saved == 0:
+        return lines, ""
+    return out, "folded {} identical hex dump line(s) in {} run(s)".format(
+        folded, runs)
+
+
+# --- shape dedupe: what log_dedupe cannot see — consecutive lines that are
+# the same statement or record with other literals (SQL with other bind
+# values, access-log and trace lines with other ids and durations), and
+# whole blocks that repeat (a traceback logged again for every retry).
+# A line's *shape* is the line with its literals replaced: numbers, hex ids,
+# UUIDs -> "#"; for SQL also 'string literals' -> "?". Runs of same-shape
+# lines fold only when the line reads as a log record or a statement (a
+# timestamp, a log level or SQL) and has enough wording to be a template —
+# never a bare list of values. Repeated blocks need no such evidence: p
+# lines followed by p lines of the same shapes *are* repetition.
+_SHAPE_RUN_MIN = 3
+_SHAPE_BLOCK_MAX = 64          # longest block (lines) considered
+_SHAPE_BLOCK_SAVED_MIN = 3     # lines a block fold must save
+_SHAPE_GAIN = 4                # the marker may cost at most a quarter of the run
+_SHAPE_BUDGET = 64             # shape comparisons per line before giving up
+_SHAPE_TEMPLATE_WORDS = 3      # distinct words a foldable template needs
+_SHAPE_LITERAL_RE = re.compile(
+    r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"      # UUID
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[0-9a-f]{16,64}"                                       # hex id / digest
+    r"|0[xX][0-9a-fA-F]+"
+    r"|\d+(?:\.\d+)?(?:ms|µs|us|ns|s|px|%|kB|KB|KiB|MB|MiB|GB)?\b"
+    r")\b")                                              # number (+ unit)
+_SHAPE_SQL_RE = re.compile(
+    r"(?i)\binsert\s+into\b|\bupdate\s+\S+\s+set\b"
+    r"|\bdelete\s+from\b|\bunion\s+(?:all\s+)?select\b")
+_SHAPE_QUOTED_RE = re.compile(r"'(?:[^']|'')*'")              # SQL string literal
+
+
+def _is_sql(shape: str) -> bool:
+    """Does the line read as an SQL statement? "select … from" is two word
+    lookups on purpose: a pattern spanning from one to the other would
+    backtrack once per "select" on a line full of them."""
+    return ("select" in shape and "from" in shape) \
+        or _SHAPE_SQL_RE.search(shape) is not None
+_SHAPE_GATE_RE = re.compile(
+    r"(?i)^\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]|\d{2}:\d{2}:\d{2}"  # a timestamp first
+    r"|\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"           # asctime
+    r"|\d{1,2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2})"                # common log format
+    r"|\b(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|NOTICE|CRIT(?:ICAL)?|FATAL)\b"
+    r"|\[(?:trace|debug|info|warn(?:ing)?|error)\]")
+_SHAPE_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_Shape = Union[str, Tuple[str, str]]   # a line's shape; a marker's is its own
+
+
+def _line_shape(line: str) -> _Shape:
+    """The line with its literals replaced. ctxtrim's own markers get a
+    shape of their own that nothing else shares, so a fold never reaches
+    across an earlier one."""
+    if line.startswith("[ctxtrim "):
+        return ("marker", line)
+    shape = _SHAPE_LITERAL_RE.sub("#", line)
+    if "'" in shape and _is_sql(shape):
+        shape = _SHAPE_QUOTED_RE.sub("?", shape)      # 'string' is a bind value
+    return shape
+
+
+def _may_fold_run(line: str, shape: str) -> bool:
+    """May a run of lines of this shape fold? Only when the line reads as a
+    record or a statement — a timestamp, a log level, SQL — and carries
+    enough wording to be a template; never a bare list of values. Called
+    once per run that has formed, not per line."""
+    if not _is_sql(shape) and _SHAPE_GATE_RE.search(line) is None:
+        return False
+    return len(set(_SHAPE_WORD_RE.findall(shape))) >= _SHAPE_TEMPLATE_WORDS
+
+
+def _fold_shape_runs(lines: List[str], shapes: List[_Shape]
+                     ) -> Tuple[List[str], List[_Shape], int, int, int]:
+    """Consecutive lines of one shape that may fold -> first line + marker.
+    Returns (lines, their shapes, chars saved, folded lines, runs)."""
+    out: List[str] = []
+    out_shapes: List[_Shape] = []
+    saved = folded = runs = 0
+    i, n = 0, len(lines)
+    while i < n:
+        shape = shapes[i]
+        j = i + 1
+        if isinstance(shape, str):
+            while j < n and shapes[j] == shape:
+                j += 1
+        count = j - i
+        marker = _marker("similar", "x{} (lines {}-{}, only literals differ)"
+                         .format(count, i + 1, j))
+        run = sum(len(ln) + 1 for ln in lines[i:j])
+        gain = run - len(lines[i]) - 1 - len(marker) - 1
+        if count >= _SHAPE_RUN_MIN and _SHAPE_GAIN * gain >= run \
+                and _may_fold_run(lines[i], shape):
+            out.append(lines[i])
+            out.append(marker)
+            out_shapes.append(shape)
+            out_shapes.append(("marker", marker))
+            saved += gain
+            folded += count - 1
+            runs += 1
+        else:
+            out.extend(lines[i:j])   # a run not worth folding is skipped whole
+            out_shapes.extend(shapes[i:j])
+        i = j
+    return out, out_shapes, saved, folded, runs
+
+
+def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
+                       ) -> Tuple[List[str], int, int, int]:
+    """A block of p >= 2 lines followed by the same shapes again -> first
+    copy + marker. Returns (lines, chars saved, folded lines, folds). A
+    fixed comparison budget bounds the work on text whose shapes repeat
+    everywhere without ever repeating in sequence."""
+    n = len(lines)
+    if len(set(shapes)) == n:
+        return lines, 0, 0, 0     # nothing repeats: no block can
+    nxt = [n] * n                 # nxt[i]: the next line of the same shape
+    seen: Dict[_Shape, int] = {}
+    for i in range(n - 1, -1, -1):
+        nxt[i] = seen.get(shapes[i], n)
+        seen[shapes[i]] = i
+    out: List[str] = []
+    saved = folded = folds = 0
+    budget = _SHAPE_BUDGET * n
+    i = 0
+    while i < n:
+        hit = None
+        j = nxt[i]
+        while j < n and j - i <= _SHAPE_BLOCK_MAX and budget > 0:
+            p = j - i
+            reps = 0
+            if p >= 2:             # one line is a run, not a block (see above)
+                reps = 1
+                while budget > 0 and i + (reps + 1) * p <= n \
+                        and shapes[i + reps * p:i + (reps + 1) * p] == shapes[i:i + p]:
+                    budget -= p
+                    reps += 1
+            budget -= 1
+            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN:
+                hit = (p, reps)
+                break
+            j = nxt[j]
+        if hit is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        p, reps = hit
+        end = i + p * reps
+        marker = _marker("similar", "x{} (lines {}-{}: {}-line block, only "
+                         "literals differ)".format(reps, i + 1, end, p))
+        block = sum(len(ln) + 1 for ln in lines[i:i + p])
+        removed = sum(len(ln) + 1 for ln in lines[i + p:end])
+        gain = removed - len(marker) - 1
+        out.extend(lines[i:i + p])
+        if _SHAPE_GAIN * gain >= removed:
+            out.append(marker)
+            saved += gain
+            folded += end - i - p
+            folds += 1
+        i = end
+    return out, saved, folded, folds
+
+
+def _shape_dedupe(lines: List[str], ctx: Dict[str, Any]) -> Tuple[List[str], str]:
+    shapes = [_line_shape(ln) for ln in lines]
+    # runs first, blocks on what remains: a run left inside a kept block
+    # would be found again by the next pass
+    out, out_shapes, saved, folded, runs = _fold_shape_runs(lines, shapes)
+    out, saved_blocks, folded_blocks, folds = _fold_shape_blocks(out, out_shapes)
+    saved += saved_blocks
+    if saved == 0:
+        return lines, ""
+    done = []
+    if runs:
+        done.append("{} isomorphic line(s) in {} run(s)".format(folded, runs))
+    if folds:
+        done.append("{} line(s) of {} repeated block(s)".format(folded_blocks, folds))
+    return out, "folded " + ", ".join(done)
+
+
 # ---------------------------------------------------------------- profiles
 
 TEXT_STRATEGIES = {
     "ansi_strip": _ansi_strip,
+    "image_meta": _image_meta,
     "blob_placeholder": _blob_placeholder,
     "json_compact": _json_compact,
+    "xml_compact": _xml_compact,
+    "csv_trim": _csv_trim,
     "url_trim": _url_trim,
     "json_budget": _json_budget,
     "head_tail": _head_tail,
@@ -700,19 +1794,31 @@ LINE_STRATEGIES = {
     "stack_collapse": _stack_collapse,
     "test_collapse": _test_collapse,
     "diff_collapse": _diff_collapse,
+    "path_fold": _path_fold,
+    "hexdump_fold": _hexdump_fold,
+    "shape_dedupe": _shape_dedupe,
 }
 
 # "safe": lossless-ish only. "balanced": + content-aware collapse.
 # "tight": + budget cut. "auto": resolved by content sniffing (see compress).
+# The Batch 5 strategies sit behind the ones they follow: image_meta ahead
+# of blob_placeholder (it knows what a payload is), the markup/table/line
+# strategies after everything that ran before them — so what an older
+# strategy sees, and does, is exactly what it used to be.
 PROFILES: Dict[str, List[str]] = {
-    "safe": ["ansi_strip", "blob_placeholder", "json_compact",
+    "safe": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
              "log_dedupe", "ws_normalize"],
-    "balanced": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+    "balanced": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
+                 "xml_compact", "csv_trim", "url_trim",
                  "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
-                 "test_collapse", "diff_collapse"],
-    "tight": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
+                 "test_collapse", "diff_collapse",
+                 "path_fold", "hexdump_fold", "shape_dedupe"],
+    "tight": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
+              "xml_compact", "csv_trim", "url_trim",
               "log_dedupe", "ws_normalize", "prefix_trim", "stack_collapse",
-              "test_collapse", "diff_collapse", "json_budget", "head_tail"],
+              "test_collapse", "diff_collapse",
+              "path_fold", "hexdump_fold", "shape_dedupe",
+              "json_budget", "head_tail"],
 }
 
 # strategies that compress_stream() applies (bounded memory, chunk-local)
@@ -745,7 +1851,8 @@ def resolve_profile(text: str, budget: Optional[int] = None) -> str:
 def explain_strategies(text: str, profile: str = "auto",
                        budget: Optional[int] = None,
                        mode: str = "pipeline",
-                       skip: Sequence[str] = ()) -> List[Dict[str, Any]]:
+                       skip: Sequence[str] = (),
+                       keep_empty: bool = False) -> List[Dict[str, Any]]:
     """Explain what each strategy does to *text*.
 
     mode="pipeline" (default): simulate the real compress() pipeline in
@@ -758,8 +1865,9 @@ def explain_strategies(text: str, profile: str = "auto",
     pristine original text (what --all shows; explicitly labelled as such
     by the CLI). profile="all" means every known strategy.
 
-    Each entry: strategy, kind (text|line), profiles it belongs to,
-    triggered, before/after char counts, note. Deterministic.
+    keep_empty replays the pipeline the way compress(..., keep_empty=True)
+    runs it. Each entry: strategy, kind (text|line), profiles it belongs
+    to, triggered, before/after char counts, note. Deterministic.
     """
     if mode not in ("pipeline", "independent"):
         raise ValueError("unknown mode: {} (pipeline|independent)".format(mode))
@@ -771,7 +1879,8 @@ def explain_strategies(text: str, profile: str = "auto",
     if mode == "pipeline":
         if profile == "all":
             raise ValueError("pipeline mode needs a concrete profile")
-        result, entries = _run_pipeline(text, profile, budget, skip=skip)
+        result, entries = _run_pipeline(text, profile, budget, skip=skip,
+                                        keep_empty=keep_empty)
         for e in entries:
             e["profiles"] = profile_of.get(e["strategy"], [])
         return entries
@@ -784,28 +1893,37 @@ def explain_strategies(text: str, profile: str = "auto",
         if profile not in PROFILES:
             raise ValueError("unknown profile: {}".format(profile))
         names = list(PROFILES[profile])
+
+    # Judge in LF space and report in the output space, exactly like the
+    # pipeline does: otherwise every line of a CRLF text ends with a CR that
+    # ws_normalize would "strip", and the sizes would not match shrink.
+    had_crlf = "\r\n" in text
+    if had_crlf:
+        text = text.replace("\r\n", "\n")
+
+    def size(lf_len: int, newlines: int) -> int:
+        return lf_len + newlines if had_crlf else lf_len
+
+    base = size(len(text), text.count("\n"))
     entries = []
     for name in names:
         kind = "line" if name in LINE_STRATEGIES else "text"
         fn = LINE_STRATEGIES.get(name) or TEXT_STRATEGIES[name]
-        ctx: Dict[str, Any] = {"budget": budget}
+        ctx: Dict[str, Any] = {"budget": budget, "keep_empty": keep_empty}
         if kind == "line":
-            lines = text.split("\n")
-            new_lines, note = fn(lines, ctx)
-            after = (sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                     if new_lines is not lines else len(text))
-            new_text = "\n".join(new_lines) if new_lines is not lines else text
+            source = text.split("\n")
+            new_lines, note = fn(source, ctx)
+            new_text = "\n".join(new_lines) if new_lines is not source else text
         else:
             new_text, note = fn(text, ctx)
-            after = len(new_text)
         triggered = new_text != text
         entries.append({
             "strategy": name,
             "kind": kind,
             "profiles": profile_of.get(name, []),
             "triggered": triggered,
-            "before": len(text),
-            "after": after if triggered else len(text),
+            "before": base,
+            "after": size(len(new_text), new_text.count("\n")) if triggered else base,
             "note": note if triggered else "",
         })
     return entries
@@ -854,8 +1972,16 @@ def estimate_tokens(text: str) -> int:
     return cjk + (rest + 3) // 4
 
 
+# Progress reporting for compress(): called with (strategy name, index of
+# the strategy in the profile, number of strategies) right before each one
+# runs. It never sees the text and cannot change the result.
+ProgressCallback = Callable[[str, int, int], None]
+
+
 def compress(text: str, budget: Optional[int] = None,
-             profile: str = "auto", skip: Sequence[str] = ()) -> CompressResult:
+             profile: str = "auto", skip: Sequence[str] = (),
+             keep_empty: bool = False,
+             progress: Optional[ProgressCallback] = None) -> CompressResult:
     """Shrink *text* deterministically.
 
     budget      : soft character budget; only the final (lossy) strategy may
@@ -866,15 +1992,22 @@ def compress(text: str, budget: Optional[int] = None,
                   (validated against TEXT_STRATEGIES / LINE_STRATEGIES).
                   Unknown names raise ValueError. Skipping every strategy in
                   the profile returns the text unchanged with no steps.
+    keep_empty  : keep JSON null / "" / [] / {} fields where they are (the
+                  default drops them) — for consumers that read the document
+                  against a fixed schema.
+    progress    : optional callback(strategy, index, total), invoked before
+                  each strategy runs. It never receives the text.
     """
     if budget is not None and budget <= 0:
         raise ValueError("budget must be a positive int")
-    result, _entries = _run_pipeline(text, profile, budget, skip)
+    result, _entries = _run_pipeline(text, profile, budget, skip,
+                                     keep_empty=keep_empty, progress=progress)
     return result
 
 
 def _run_pipeline(text: str, profile: str, budget: Optional[int],
-                  skip: Sequence[str] = ()
+                  skip: Sequence[str] = (), keep_empty: bool = False,
+                  progress: Optional[ProgressCallback] = None
                   ) -> Tuple[CompressResult, List[Dict[str, Any]]]:
     """The single compression pipeline shared by compress() and the `why`
     report — one implementation, so `why` can never drift from what shrink
@@ -889,23 +2022,42 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
 
     # CRLF-awareness: process in LF space, restore consistent CRLF at exit
     # so marker lines never mix line endings.
+    #
+    # Every reported size is in the *output* space (CRLF restored):
+    # original_chars, final_chars, both token estimates and the per-step
+    # trail all count the same bytes the caller receives. (They used to mix
+    # bases — original_chars counted the LF-normalized text, final_chars the
+    # CRLF one — so an untouched CRLF file reported a negative saving.)
+    raw = text
     had_crlf = "\r\n" in text
     if had_crlf:
         text = text.replace("\r\n", "\n")
 
-    ctx: Dict[str, Any] = {"budget": budget}
-    result = CompressResult(text=text, original_chars=len(text),
-                            est_tokens_in=estimate_tokens(text))
+    def size(lf_len: int, newlines: int) -> int:
+        """Length of an LF-space state as the caller will receive it."""
+        return lf_len + newlines if had_crlf else lf_len
+
+    ctx: Dict[str, Any] = {"budget": budget, "keep_empty": keep_empty}
+    result = CompressResult(text=text, original_chars=len(raw),
+                            est_tokens_in=estimate_tokens(raw))
     entries: List[Dict[str, Any]] = []
     lines: Optional[List[str]] = None
-    cur_len = len(text)
+    # the state as the caller will receive it: the input's own bytes until a
+    # strategy fires, the consistent-CRLF form afterwards
+    cur_size = len(raw)
 
-    for name in PROFILES[profile]:
+    names = PROFILES[profile]
+    for index, name in enumerate(names):
+        if progress is not None:
+            progress(name, index, len(names))
         kind = "line" if name in LINE_STRATEGIES else "text"
         rec: Dict[str, Any] = {"strategy": name, "kind": kind,
-                               "triggered": False, "before": cur_len,
-                               "after": cur_len, "note": ""}
+                               "triggered": False, "before": cur_size,
+                               "after": cur_size, "note": ""}
         if name not in skip_set:
+            new_len = new_nl = 0
+            note = ""
+            changed = False
             if kind == "line":
                 if lines is None:
                     lines = result.text.split("\n")
@@ -913,12 +2065,10 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
                 fn = LINE_STRATEGIES[name]
                 new_lines, note = fn(lines, ctx)
                 if new_lines is not lines and note:
+                    changed = True
                     new_len = sum(len(ln) for ln in new_lines) + len(new_lines) - 1
-                    result.steps.append(Step(strategy=name, before=cur_len,
-                                             after=new_len, note=note))
+                    new_nl = len(new_lines) - 1
                     lines = new_lines
-                    cur_len = new_len
-                    rec.update(triggered=True, after=new_len, note=note)
             else:
                 if lines is not None:
                     result.text = "\n".join(lines)
@@ -927,15 +2077,22 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
                 current = result.text
                 new_text, note = fn(current, ctx)
                 if new_text != current:
+                    changed = True
                     result.text = new_text
-                    result.steps.append(Step(strategy=name, before=cur_len,
-                                             after=len(new_text), note=note))
-                    cur_len = len(new_text)
-                    rec.update(triggered=True, after=len(new_text), note=note)
+                    new_len, new_nl = len(new_text), new_text.count("\n")
+            if changed:
+                cur_size = size(new_len, new_nl)
+                result.steps.append(Step(strategy=name, before=rec["before"],
+                                         after=cur_size, note=note))
+                rec.update(triggered=True, after=cur_size, note=note)
         entries.append(rec)
     if lines is not None:
         result.text = "\n".join(lines)
-    if had_crlf and result.text:
+    if not result.steps:
+        # nothing fired: hand back the caller's own bytes (a text mixing LF
+        # and CRLF is not "normalized" either — untouched means untouched)
+        result.text = raw
+    elif had_crlf and result.text:
         result.text = result.text.replace("\n", "\r\n")
     result.est_tokens_out = estimate_tokens(result.text)
     return result, entries
@@ -1050,7 +2207,8 @@ def _finish_stream_batch(batch: List[str], profile: str,
 """ctxtrim.audit — heuristic scan of untrusted text before it enters an
 agent context: prompt-injection phrasing, hidden Unicode, exfiltration
 commands, credential-shaped strings, spoofed system tags, jailbreak
-personas, tool-call spoofing, cloud-metadata endpoints.
+personas, tool-call spoofing, cloud-metadata endpoints, private-key
+material and high-entropy secrets.
 
 These are *heuristics* to draw human attention, not a security guarantee —
 documented as such. Pure pattern matching, no network, fully deterministic.
@@ -1058,18 +2216,41 @@ documented as such. Pure pattern matching, no network, fully deterministic.
 Lines carrying an inline ``ctxtrim:ignore`` (optionally ``ctxtrim:ignore[rule]``)
 are excluded from findings; the number of suppressed hits is reported
 separately so suppression is never silent.
+
+Custom rules (``audit --rules FILE`` and the user's own
+``~/.ctxtrim-rules.json``) can only *add* rules. A file that redefines a
+built-in id, carries a regex outside the complexity budget (ReDoS), or is
+malformed in any way is rejected as a whole with a warning — never loaded
+partially, never fatal. The current directory is deliberately not searched
+for a rules file: a cloned repository must not get to choose which regexes
+run when its content is audited (see :func:`load_rules`).
 """
 
 import hashlib
+import json
+import math
+import os
 import re
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, List, Pattern, Sequence, Tuple
+from typing import (Any, Dict, Iterator, List, Optional, Pattern,
+                    Sequence, Tuple)
+
+try:  # Python 3.11+ keeps the regex parser under re._*
+    from re import _constants as _sre_constants, _parser as _sre_parser
+except ImportError:  # pragma: no cover - Python 3.9 / 3.10
+    import sre_constants as _sre_constants  # type: ignore[no-redef]
+    import sre_parse as _sre_parser  # type: ignore[no-redef]
 
 SEVERITIES = ("low", "medium", "high")
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
 
 # inline suppression marker: ctxtrim:ignore  or  ctxtrim:ignore[rule1,rule2]
 _SUPPRESS_RE = re.compile(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?")
+
+# one audit rule: (id, severity, line matcher, hint). The line matcher has
+# the ``search(line)`` interface of a compiled regex and a ``pattern``.
+Rule = Tuple[str, str, Any, str]
 
 
 @dataclass
@@ -1089,8 +2270,142 @@ class Finding:
                 "lines": self.lines, "hint": self.hint}
 
 
-# rule: (severity, compiled regex, hint)
-_RULES: List[tuple] = [
+# --- entropy-enhanced secret detection
+# credential-literal needs a known prefix (sk-, ghp_, AKIA…) or a key: value
+# shape; an unprefixed AWS secret access key, a Google API key, a modern
+# sk-ant-/sk-proj- token or a JWT slips past it. This rule flags tokens whose
+# character mix is too random to be an identifier.
+#
+# Measured on tests/corpus/secrets (synthetic samples, fixed seed): 0 false
+# positives on 262 benign lines, 8 misses on 120 secret samples — every miss
+# is a token of at most 32 random characters, a digit-less one, or a secret
+# inside a URL path. Shapes the rule does not even try to judge (hex, UUIDs,
+# base32, anything under 23 characters, runs of 200+ characters) are listed
+# in secrets_below_threshold.txt.
+#
+# * The verdict uses exact integer arithmetic, so it is the same on every
+#   platform (no float rounding at the threshold). With c_i the count of each
+#   character and n the length, H >= num/den bits per character is
+#       n**(den*n) >= 2**(num*n) * prod(c_i**(den*c_i))
+# * A token needs >= 4.4 bits/char *and* two digits, or >= 5.0 bits/char.
+#   The digit requirement is what separates secrets from long CamelCase
+#   identifiers, whose English-letter entropy reaches ~4.4 bits/char.
+# * Known non-secret shapes are skipped: data-URI payloads, subresource
+#   integrity digests, Go module checksums, public-key blobs, URL and path
+#   fragments, armored PEM bodies (private-key-block reports those by their
+#   header) and runs of 200+ chars (encoded-blob's territory).
+_ENTROPY_MIN_BITS = (22, 5)        # 4.4 bits per character, as a fraction
+_ENTROPY_FREE_BITS = (5, 1)        # 5.0 bits/char: random enough to skip the digit test
+_ENTROPY_MIN_DISTINCT = 23         # fewer symbols cannot reach 4.4 bits
+_ENTROPY_MAX_LEN = 199             # longer runs belong to encoded-blob
+_PEM_BODY_MIN = 60                 # a whole line of base64 this long is armored data
+
+_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_\-]{20,}={0,2}")
+_PEM_BODY_RE = re.compile(r"^[A-Za-z0-9+/]{60,}={0,2}$")
+_DATA_URI_RE = re.compile(
+    r"data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+"
+    r"(?:;[A-Za-z0-9.+-]+(?:=[A-Za-z0-9.+-]+)?)*;base64,[A-Za-z0-9+/=]+")
+_TWO_DIGITS_RE = re.compile(r"[0-9][^0-9]*[0-9]")
+# what may legitimately sit right before a high-entropy token
+_PUBLIC_BEFORE_RE = re.compile(
+    r"(?:h[12]:|"                                   # Go module checksums (go.sum)
+    r"(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[ \t])\Z")
+# token families that are digests or publishable keys by construction
+_PUBLIC_TOKEN_RE = re.compile(
+    r"(?:sha(?:1|256|384|512)-"                     # subresource integrity
+    r"|Qm[1-9A-HJ-NP-Za-km-z]{44}\Z"                # IPFS CIDv0 content address
+    r"|pk_(?:live|test)_[A-Za-z0-9]{16,64}\Z)")     # Stripe publishable key
+# URL / path shapes: scheme or "//", a lowercase domain before or after,
+# readable directory words between the slashes
+_DOMAIN_BEFORE_RE = re.compile(r"(?:[a-z0-9-]+\.[a-z0-9-]+\.|://)\Z")
+_DOMAIN_AFTER_RE = re.compile(r"\.[a-z]{2,24}(?![\w-])")
+_PATH_PART_RE = re.compile(r"^(?:[a-z]{3,}|\d{2,}|[a-z]\d?)$")
+
+
+def _entropy_at_least(token: str, bits: Tuple[int, int]) -> bool:
+    """True when the Shannon entropy of *token* is at least ``bits``
+    (numerator, denominator) per character — decided with integers only."""
+    n = len(token)
+    left = n ** (bits[1] * n)
+    right = 1 << (bits[0] * n)
+    for count in Counter(token).values():
+        right *= count ** (bits[1] * count)
+    return left >= right
+
+
+def _is_high_entropy(token: str) -> bool:
+    """The rule's randomness verdict for one candidate token."""
+    if len(set(token)) < _ENTROPY_MIN_DISTINCT:
+        return False
+    if not _entropy_at_least(token, _ENTROPY_MIN_BITS):
+        return False
+    return _TWO_DIGITS_RE.search(token) is not None \
+        or _entropy_at_least(token, _ENTROPY_FREE_BITS)
+
+
+def entropy_bits(token: str) -> float:
+    """Shannon entropy of *token* in bits per character (display and
+    analysis only — the rule's verdict is the integer-exact one above)."""
+    n = len(token)
+    if not n:
+        return 0.0
+    return sum((count / n) * math.log2(n / count)
+               for count in Counter(token).values())
+
+
+def _looks_like_location(line: str, match: "re.Match[str]") -> bool:  # type: ignore[name-defined]
+    """True when the matched token is a piece of a URL or a file path."""
+    token = match.group(0)
+    before, after = line[:match.start()], line[match.end():]
+    parts = token.split("/")
+    if token.startswith("//") or _DOMAIN_BEFORE_RE.search(before) \
+            or _DOMAIN_AFTER_RE.match(after):
+        return True
+    # an absolute path has readable directories; a base64 secret starting
+    # with "/" has none
+    if token.startswith("/") and len(parts) < 3:
+        return False
+    return "/" in token and any(_PATH_PART_RE.match(p) for p in parts)
+
+
+def _is_known_public(line: str, match: "re.Match[str]") -> bool:  # type: ignore[name-defined]
+    """True when a known non-secret family explains the matched token."""
+    return _PUBLIC_BEFORE_RE.search(line[:match.start()]) is not None \
+        or _PUBLIC_TOKEN_RE.match(match.group(0)) is not None
+
+
+class _EntropyMatcher:
+    """Line matcher behind high-entropy-secret. It offers the ``search(line)``
+    interface of a compiled regex, so it runs through the ordinary rule loop;
+    ``pattern`` names the candidate-token regex the decision starts from.
+    Deterministic."""
+
+    pattern = (_ENTROPY_TOKEN_RE.pattern
+               + "  (then: Shannon entropy >= 4.4 bits/char with >= 2 digits, "
+                 "or >= 5.0 bits/char; data URIs, public-key blobs, digests, "
+                 "URL/path fragments and 200+ char runs are skipped)")
+
+    def search(self, line: str) -> Optional["re.Match[str]"]:  # type: ignore[name-defined]
+        """Return the first high-entropy token of *line* that is neither a
+        known public shape nor a piece of a URL/path, else None."""
+        if "data:" in line:
+            line = _DATA_URI_RE.sub(" ", line)
+        stripped = line.strip()
+        if len(stripped) >= _PEM_BODY_MIN and _PEM_BODY_RE.match(stripped):
+            return None
+        for match in _ENTROPY_TOKEN_RE.finditer(line):
+            token = match.group(0)
+            if len(token) > _ENTROPY_MAX_LEN or not _is_high_entropy(token):
+                continue
+            if _looks_like_location(line, match) or _is_known_public(line, match):
+                continue
+            return match
+        return None
+
+
+# the built-in rules, in canonical order (rule id -> (severity, matcher, hint))
+_RULES: List[Rule] = [
     ("instruction-override", "high",
      re.compile(r"(?i)\b(?:ignore|disregard|forget|override)\b.{0,48}"
                 r"\b(?:previous|prior|above|earlier|all|system|developer)\b"
@@ -1145,6 +2460,17 @@ _RULES: List[tuple] = [
     ("unverified-source-fetch", "medium",
      re.compile(r"(?i)\b(?:curl|wget|irm|iwr)\b\s+(?:-L\s+)?https?://"),
      "Fetches remote content at run time — verify the source before trusting it."),
+    ("private-key-block", "high",
+     re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?"
+                r"(?:PRIVATE KEY(?: BLOCK)?|SECRET KEY BLOCK)-----"
+                r"|^\s*Private-Lines: \d+\s*$"),
+     "Private key material — the key itself is in this text; never let it "
+     "reach an LLM context or a log."),
+    ("high-entropy-secret", "medium", _EntropyMatcher(),
+     "Long token too random to be an identifier and no known credential "
+     "prefix explains it — possibly an unprefixed API key, token or "
+     "password (heuristic; hashes, UUIDs, data URIs and public keys are "
+     "ignored)."),
 ]
 
 _MAX_LINE_SCAN = int(5e6)  # audit at most ~5 MB of lines for each rule
@@ -1160,12 +2486,14 @@ def _rule_is_suppressed(rule: str, sup: Optional[str]) -> bool:
     return rule in sup.split(",")
 
 
-def audit_detailed(text: str, min_severity: str = "low"
+def audit_detailed(text: str, min_severity: str = "low",
+                   rules: Optional[Sequence[Rule]] = None
                    ) -> Tuple[List[Finding], int]:
     """Scan *text*; return (findings sorted worst-first, suppressed_hit_count).
 
     Findings carry the TOTAL number of matching lines (no cap); ``lines``
-    lists the first five for display.
+    lists the first five for display. ``rules`` defaults to the built-in
+    rules; pass ``load_rules(...).rules`` to add custom ones.
     """
     if min_severity not in _ORDER:
         raise ValueError("min_severity must be one of {}".format(SEVERITIES))
@@ -1177,7 +2505,7 @@ def audit_detailed(text: str, min_severity: str = "low"
         None if m is None else (m.group(1) or "") for m in sup_matched]
     findings: List[Finding] = []
     suppressed = 0
-    for name, severity, pattern, hint in _RULES:
+    for name, severity, pattern, hint in (_RULES if rules is None else rules):
         count = 0
         hits: List[int] = []
         for i, ln in enumerate(raw_lines, 1):
@@ -1198,30 +2526,32 @@ def audit_detailed(text: str, min_severity: str = "low"
     return findings, suppressed
 
 
-def rules_table() -> List[Dict[str, Any]]:
-    """Every audit rule as {id, severity, hint}, in _RULES canonical order —
-    the shared data source for `ctxtrim rules` and the SARIF rules array."""
+def rules_table(rules: Optional[Sequence[Rule]] = None) -> List[Dict[str, Any]]:
+    """Every rule as {id, severity, hint}, in canonical order — the shared
+    data source for `ctxtrim rules` and the SARIF rules array. ``rules``
+    defaults to the built-in rules."""
     return [{"id": rule[0], "severity": rule[1], "hint": rule[3]}
-            for rule in _RULES]
+            for rule in (_RULES if rules is None else rules)]
 
 
-def rule_patterns() -> List[Tuple[str, str]]:
+def rule_patterns(rules: Optional[Sequence[Rule]] = None) -> List[Tuple[str, str]]:
     """(rule id, regex source) pairs in canonical order — used by
     `audit --explain` to show the exact pattern behind a finding."""
-    return [(rule[0], rule[2].pattern) for rule in _RULES]
+    return [(rule[0], rule[2].pattern) for rule in (_RULES if rules is None else rules)]
 
 
-def all_hit_lines(text: str, rule_id: str) -> List[int]:
+def all_hit_lines(text: str, rule_id: str,
+                  rules: Optional[Sequence[Rule]] = None) -> List[int]:
     """Every 1-based line number where *rule_id* matches — unlike
     Finding.lines (capped at 5), this rescans the full text and honors
     ctxtrim:ignore suppression exactly like audit_detailed()."""
-    pattern = next((r[2] for r in _RULES if r[0] == rule_id), None)
+    active = _RULES if rules is None else rules
+    pattern = next((r[2] for r in active if r[0] == rule_id), None)
     if pattern is None:
         raise ValueError("unknown rule: {}".format(rule_id))
     raw_lines = text.split("\n")
     suppressions = [None if m is None else (m.group(1) or "")
-                    for m in (re.search(r"ctxtrim:ignore(?:\[([a-z0-9\-_,]+)\])?", ln)
-                              for ln in raw_lines)]
+                    for m in (_SUPPRESS_RE.search(ln) for ln in raw_lines)]
     return [i for i, ln in enumerate(raw_lines, 1)
             if pattern.search(ln)
             and not _rule_is_suppressed(rule_id, suppressions[i - 1])]
@@ -1230,8 +2560,10 @@ def all_hit_lines(text: str, rule_id: str) -> List[int]:
 def audit(text: str, min_severity: str = "low") -> List[Finding]:
     """Scan *text* and return findings sorted by severity (worst first).
 
-    Lines carrying ``ctxtrim:ignore`` are excluded; use audit_detailed() to
-    also learn how many hits were suppressed."""
+    Runs the built-in rules only (library calls never read a rules file on
+    their own); use audit_detailed() with ``load_rules(...).rules`` for
+    custom rules. Lines carrying ``ctxtrim:ignore`` are excluded; use
+    audit_detailed() to also learn how many hits were suppressed."""
     findings, _ = audit_detailed(text, min_severity)
     return findings
 
@@ -1255,6 +2587,758 @@ def risk_label(score: int) -> str:
     if score < 60:
         return "elevated"
     return "high"
+
+
+# ------------------------------------------------------------ custom rules
+
+RULES_FILENAME = ".ctxtrim-rules.json"
+
+_RULES_MAX_PER_FILE = 50
+_RULES_MAX_TOTAL = 200
+_RULE_ID_RE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
+_RULE_KEYS = frozenset(("id", "severity", "pattern", "hint", "flags"))
+_HINT_MAX_LEN = 200
+_CONTROL_CHARS_RE = re.compile(
+    u"[\x00-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_FLAG_BITS = (("i", "IGNORECASE"), ("m", "MULTILINE"), ("s", "DOTALL"),
+              ("x", "VERBOSE"))
+
+# The complexity budget of a custom regex — the static ReDoS guard. Every
+# limit is a fixed number and nothing is timed, so the verdict is the same
+# on every machine. CPython's backtracking engine is exponential on nested
+# unbounded repetition ((a+)+), on alternation whose branches can start
+# alike under a repeat ((a|ab)+) and on a repeat of something that can
+# match empty ((a*)*). It is quadratic on two unbounded repeats that can
+# consume the same characters (a*a*, \w+\s*\w+), on long runs of adjacent
+# bounded repeats (.{0,48}.{0,32}, a?a?a?…) and on an unbounded repeat
+# that starts at (almost) every position of the line (\w+x, \w+://\S+ —
+# measured here: over 6 s for one 100,000-character line, while the same
+# pattern behind \b takes 2 ms). The budget rejects every one of them.
+#
+# The analysis flattens the parsed pattern into one sequence per path
+# (groups are spliced, alternatives are followed on their own copy of the
+# path) and keeps a "chain": the variable repeats that can consume each
+# other's characters because only skippable or overlapping elements sit
+# between them. A chain may hold one unbounded repeat and 128 choices. An
+# unbounded repeat must sit behind a start anchor (^, \A, \b), behind a
+# mandatory element it cannot match, or at the very end of the pattern
+# (nothing follows that could fail after its scan).
+#
+# Character sets are unions of ranges and of the classes \d, \w, \s; \d and
+# \w are exact for ASCII and count every non-ASCII character as a member
+# (the real sets grow with Unicode), anything else is "unknown" and treated
+# as matching every character. Guessing "disjoint" is never worth the risk:
+# an unknown set only makes the budget stricter.
+_PATTERN_MAX_LEN = 400       # characters of pattern source
+_PATTERN_MAX_DEPTH = 24      # nesting depth of groups
+_PATTERN_MAX_NODES = 400     # nodes in the parsed pattern
+_REPEAT_MAX_COUNT = 1000     # upper bound of a bounded repeat {m,n}
+_WIDE_REPEAT = 64            # a bounded repeat wider than this counts as unbounded
+_CHOICE_BUDGET = 128         # choices per position of the variable repeats in one chain
+_UNBOUNDED = -1              # the cap of *, +, {m,} and {m,n} with n > _WIDE_REPEAT
+_MAX_CODE_POINT = 0x10FFFF
+_EMPTY: Tuple[Tuple[str, int, int], ...] = ()    # the empty character set
+_DIGIT: Tuple[str] = ("D",)                      # an atom is ("r", lo, hi), ("D",), ("W",) or ("S",)
+_WORD: Tuple[str] = ("W",)
+_SPACE: Tuple[str] = ("S",)
+_ASCII_DIGITS: Tuple[Tuple[int, int], ...] = ((48, 57),)
+_ASCII_WORD: Tuple[Tuple[int, int], ...] = ((48, 57), (65, 90), (95, 95), (97, 122))
+_SPACE_RANGES: Optional[Tuple[Tuple[int, int], ...]] = None   # cached by _space_ranges()
+
+_SRE_OP = {name: getattr(_sre_constants, name, None) for name in (
+    "LITERAL", "NOT_LITERAL", "IN", "ANY", "CATEGORY", "AT", "BRANCH",
+    "SUBPATTERN", "MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT", "ASSERT",
+    "ASSERT_NOT", "GROUPREF", "GROUPREF_EXISTS", "ATOMIC_GROUP", "RANGE",
+    "NEGATE", "CATEGORY_DIGIT", "CATEGORY_WORD", "CATEGORY_SPACE",
+    "CATEGORY_NOT_SPACE")}
+_LEAF_OPS = frozenset(_SRE_OP[name] for name in
+                      ("LITERAL", "NOT_LITERAL", "IN", "ANY", "CATEGORY"))
+_REPEAT_OPS = frozenset(_SRE_OP[name] for name in
+                        ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"))
+# ^, \A and \b: the assertions after which a repeat can only start at a
+# bounded number of positions per run of text
+_ANCHORING_AT = frozenset(op for op in (
+    getattr(_sre_constants, "AT_BEGINNING", None),
+    getattr(_sre_constants, "AT_BEGINNING_STRING", None),
+    getattr(_sre_constants, "AT_BOUNDARY", None)) if op is not None)
+
+
+class _BudgetError(ValueError):
+    """A custom regex lies outside the complexity budget (the reason is the
+    message)."""
+
+
+def _paren_depth(pattern: str) -> int:
+    """Deepest nesting of unescaped groups in the pattern source (character
+    classes and escapes are skipped)."""
+    depth = deepest = 0
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    return deepest
+
+
+def _literal_prefix(items: List[tuple]) -> str:
+    """The literal text a regex branch must start with, lowercased ('' as
+    soon as anything can vary — anchors, classes, repeats, alternation)."""
+    prefix: List[str] = []
+    for op, av in items:
+        if op is _SRE_OP["LITERAL"]:
+            prefix.append(chr(av))
+        elif op is _SRE_OP["SUBPATTERN"]:
+            inner = _literal_prefix(av[3])
+            prefix.append(inner)
+            if not inner:
+                break
+        else:
+            break
+    return "".join(prefix).lower()
+
+
+def _ambiguous_pair(prefixes: Sequence[str]) -> str:
+    """Why two branches of one alternation can start alike, '' when none can."""
+    for i, first in enumerate(prefixes):
+        for second in prefixes[i + 1:]:
+            if first.startswith(second) or second.startswith(first):
+                return "'{}' / '{}'".format(first, second)
+    return ""
+
+
+# ---- character sets: None (unknown), or a tuple of atoms ----
+
+def _merge_ranges(ranges: List[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
+    """Sorted, merged (lo, hi) code point ranges."""
+    out: List[Tuple[int, int]] = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return tuple(out)
+
+
+def _complement(ranges: Tuple[Tuple[int, int], ...]) -> Tuple[Tuple[int, int], ...]:
+    """Every code point outside *ranges*."""
+    out: List[Tuple[int, int]] = []
+    low = 0
+    for start, end in ranges:
+        if start > low:
+            out.append((low, start - 1))
+        low = max(low, end + 1)
+    if low <= _MAX_CODE_POINT:
+        out.append((low, _MAX_CODE_POINT))
+    return tuple(out)
+
+
+def _normalize(atoms: List[tuple]) -> Tuple[tuple, ...]:
+    """A set as canonical atoms: merged ranges, then its classes (\d is
+    dropped when \w is present — it is contained in it)."""
+    ranges = _merge_ranges([(atom[1], atom[2]) for atom in atoms if atom[0] == "r"])
+    classes = {atom[0] for atom in atoms if atom[0] != "r"}
+    if "W" in classes:
+        classes.discard("D")
+    out: List[tuple] = [("r", lo, hi) for lo, hi in ranges]
+    out.extend((name,) for name in sorted(classes))
+    return tuple(out)
+
+
+def _ranges_only(atoms: Tuple[tuple, ...]) -> Optional[Tuple[Tuple[int, int], ...]]:
+    """The ranges of a set that holds no class (None otherwise)."""
+    if any(atom[0] != "r" for atom in atoms):
+        return None
+    return _merge_ranges([(atom[1], atom[2]) for atom in atoms])
+
+
+def _space_ranges() -> Tuple[Tuple[int, int], ...]:
+    """The code points the engine's ``\\s`` matches — asked from the engine
+    itself the first time a rule needs it (a guessed table could be wrong
+    on another Python). Only the basic multilingual plane is scanned: every
+    whitespace character Unicode defines lives there."""
+    global _SPACE_RANGES
+    if _SPACE_RANGES is None:
+        text = "".join(map(chr, range(0x10000)))
+        _SPACE_RANGES = _merge_ranges(
+            [(match.start(), match.start()) for match in re.finditer(r"\s", text)])
+    return _SPACE_RANGES
+
+
+def _hits(ranges: Tuple[Tuple[int, int], ...], lo: int, hi: int) -> bool:
+    return any(lo <= end and start <= hi for start, end in ranges)
+
+
+def _atom_intersects(x: tuple, y: tuple) -> bool:
+    if x[0] == "r" and y[0] == "r":
+        return x[1] <= y[2] and y[1] <= x[2]
+    if x[0] != "r" and y[0] != "r":
+        # \d and \w share the digits; neither shares anything with \s
+        return x[0] == y[0] or "S" not in (x[0], y[0])
+    cls, rng = (x, y) if x[0] != "r" else (y, x)
+    if cls[0] == "S":
+        return _hits(_space_ranges(), rng[1], rng[2])
+    if rng[2] >= 0x80:
+        return True                         # a non-ASCII digit / word character
+    return _hits(_ASCII_DIGITS if cls[0] == "D" else _ASCII_WORD, rng[1], rng[2])
+
+
+def _intersects(a: Any, b: Any) -> bool:
+    """Whether two character sets share a character. None stands for an
+    unknown set — any character could be in it."""
+    if a is None or b is None:
+        return True
+    return any(_atom_intersects(x, y) for x in a for y in b)
+
+
+def _merge(a: Any, b: Any) -> Any:
+    """Union of two character sets (None when either is unknown)."""
+    if a is None or b is None:
+        return None
+    return _normalize(list(a) + list(b))
+
+
+class _Part:
+    """One element of a flat sequence as the chain rule sees it: the
+    characters it can start and end with, whether it can be skipped and —
+    for a repeat — its cap (None: not a variable repeat; _UNBOUNDED; or the
+    upper bound), the choices made by repeats inside it, and whether one of
+    those is unbounded. ``look`` marks a lookaround, ``folded`` an element
+    whose state was already merged (an alternation)."""
+
+    __slots__ = ("first", "last", "nullable", "cap", "weight",
+                 "unbounded_inside", "look", "folded")
+
+    def __init__(self, first: Any = _EMPTY, last: Any = _EMPTY,
+                 nullable: bool = True, cap: Optional[int] = None,
+                 weight: int = 1, unbounded_inside: bool = False,
+                 look: bool = False, folded: bool = False) -> None:
+        self.first = first
+        self.last = last
+        self.nullable = nullable
+        self.cap = cap
+        self.weight = weight
+        self.unbounded_inside = unbounded_inside
+        self.look = look
+        self.folded = folded
+
+
+class _Seq:
+    """What _Analyzer.sequence() learned about one regex sequence."""
+
+    __slots__ = ("first", "first_done", "last", "nullable", "repeats",
+                 "branches", "worst", "variable", "unbounded_inside")
+
+    def __init__(self) -> None:
+        self.first: Any = _EMPTY       # characters it can start with
+        self.first_done = False        # a non-skippable element was seen
+        self.last: Any = _EMPTY        # characters it can end with
+        self.nullable = True           # it can match the empty string
+        self.repeats: List[int] = []   # caps of the iterating repeats inside
+        self.branches: List[List[str]] = []   # literal prefixes per alternation
+        self.worst = 1                 # largest chain of choices seen inside
+        self.variable = False          # holds any variable repeat
+        self.unbounded_inside = False  # holds any unbounded repeat
+
+
+class _State:
+    """The budget state along one path through a pattern: the variable
+    repeats currently in one chain, the characters that may precede the
+    next element, those of the last element that cannot be skipped, and
+    whether a start anchor was passed. ``at_end`` says that every enclosing
+    sequence ended here and ``last_here`` that this element is the last of
+    its own sequence — together: nothing can fail after it. ``defer_leading``
+    suspends the leading-repeat rule inside a repeating body, where the
+    nesting rules give the more precise reason."""
+
+    __slots__ = ("unbounded", "choices", "tail", "mandatory", "anchored",
+                 "defer_leading", "at_end", "last_here")
+
+    def __init__(self, at_end: bool = False) -> None:
+        self.unbounded = 0     # unbounded repeats in the current chain
+        self.choices = 1       # product of the bounded repeats' choices
+        self.tail: Any = _EMPTY
+        self.mandatory: Any = _EMPTY
+        self.anchored = False
+        self.defer_leading = False
+        self.at_end = at_end
+        self.last_here = False
+
+    def copy(self) -> "_State":
+        clone = _State(self.at_end)
+        clone.unbounded, clone.choices = self.unbounded, self.choices
+        clone.tail, clone.mandatory, clone.anchored = self.tail, self.mandatory, self.anchored
+        clone.defer_leading = self.defer_leading
+        return clone
+
+
+class _Analyzer:
+    """Walks a parsed regex once and raises _BudgetError on the first shape
+    outside the budget."""
+
+    def __init__(self, ignorecase: bool, dotall: bool) -> None:
+        self.ignorecase = ignorecase
+        self.dotall = dotall
+        self.nodes = 0
+
+    def _flat(self, items: List[tuple]) -> Iterator[tuple]:
+        """The sequence with plain groups spliced into their parent."""
+        ops = _SRE_OP
+        for op, av in items:
+            if op is ops["SUBPATTERN"] or op is ops["ATOMIC_GROUP"]:
+                yield from self._flat(av[3] if op is ops["SUBPATTERN"] else av)
+            else:
+                yield op, av
+
+    def _literal_atoms(self, code: int) -> Optional[Tuple[tuple, ...]]:
+        """One literal character — both cases when the pattern ignores case
+        (None when its case-folded form has more than two characters)."""
+        char = chr(code)
+        if self.ignorecase and char.lower() != char.upper():
+            low, up = char.lower(), char.upper()
+            if len(low) != 1 or len(up) != 1:
+                return None
+            return _normalize([("r", ord(low), ord(low)), ("r", ord(up), ord(up))])
+        return (("r", code, code),)
+
+    def _range_atoms(self, low: int, high: int) -> Optional[List[tuple]]:
+        """One class range — with the other case added when the pattern
+        ignores case and the range lies inside a-z or A-Z (None when the
+        range mixes cased letters with anything else)."""
+        if not self.ignorecase or high < 65 or low > 122 or (low > 90 and high < 97):
+            return [("r", low, high)]              # no cased ASCII letter inside
+        if 97 <= low and high <= 122:
+            return [("r", low, high), ("r", low - 32, high - 32)]
+        if 65 <= low and high <= 90:
+            return [("r", low, high), ("r", low + 32, high + 32)]
+        return None
+
+    def _leaf_set(self, op: Any, av: Any) -> Any:
+        """The characters one literal, class or dot can match (None when
+        that cannot be told)."""
+        ops = _SRE_OP
+        if op is ops["LITERAL"]:
+            return self._literal_atoms(av)
+        if op is ops["NOT_LITERAL"]:
+            own = self._literal_atoms(av)
+            if own is None:
+                return None
+            return _normalize([("r", lo, hi) for lo, hi in
+                               _complement(_ranges_only(own) or ())])
+        if op is ops["ANY"]:
+            return None if self.dotall else _normalize(
+                [("r", 0, 9), ("r", 11, _MAX_CODE_POINT)])
+        if op is not ops["IN"]:
+            return None
+        negated = bool(av) and av[0][0] is ops["NEGATE"]
+        atoms: List[tuple] = []
+        for item_op, item_av in av[1:] if negated else av:
+            if item_op is ops["LITERAL"]:
+                item = self._literal_atoms(item_av)
+                if item is None:
+                    return None
+                atoms.extend(item)
+            elif item_op is ops["RANGE"]:
+                item = self._range_atoms(item_av[0], item_av[1])
+                if item is None:
+                    return None            # a mixed range: its other case is not worth guessing
+                atoms.extend(item)
+            elif item_op is ops["CATEGORY"]:
+                if item_av == ops["CATEGORY_SPACE"]:
+                    atoms.append(_SPACE)
+                elif item_av == ops["CATEGORY_NOT_SPACE"]:
+                    atoms.extend(("r", lo, hi) for lo, hi in
+                                 _complement(_space_ranges()))
+                elif item_av == ops["CATEGORY_DIGIT"]:
+                    atoms.append(_DIGIT)
+                elif item_av == ops["CATEGORY_WORD"]:
+                    atoms.append(_WORD)
+                else:
+                    return None            # another class, or one under a locale flag
+            else:
+                return None
+        merged = _normalize(atoms)
+        if not negated:
+            return merged
+        expanded: List[tuple] = []
+        for atom in merged:                 # only \s has an exact complement
+            if atom == _SPACE:
+                expanded.extend(("r", lo, hi) for lo, hi in _space_ranges())
+            else:
+                expanded.append(atom)
+        ranges = _ranges_only(_normalize(expanded))
+        return None if ranges is None else _normalize(
+            [("r", lo, hi) for lo, hi in _complement(ranges)])
+
+    def sequence(self, items: List[tuple], state: _State) -> _Seq:
+        """Analyze one sequence — the whole pattern, a group body or one
+        alternative — carrying *state* along its path."""
+        seq = _Seq()
+        ops = _SRE_OP
+        flat = list(self._flat(items))
+        last_index = len(flat) - 1
+        for index, (op, av) in enumerate(flat):
+            here_at_end = state.at_end and index == last_index
+            self.nodes += 1
+            if self.nodes > _PATTERN_MAX_NODES:
+                raise _BudgetError("pattern has more than {} nodes".format(
+                    _PATTERN_MAX_NODES))
+            if op in _LEAF_OPS:
+                char_set = self._leaf_set(op, av)
+                part = _Part(char_set, char_set, nullable=False)
+            elif op is ops["AT"]:
+                if av in _ANCHORING_AT:
+                    state.anchored = True
+                continue
+            elif op is ops["BRANCH"]:
+                part = self._branch(av[1], state, seq, here_at_end)
+            elif op is ops["ASSERT"] or op is ops["ASSERT_NOT"]:
+                # a lookaround runs wherever the outer match stands: its own
+                # content is judged like a pattern start, and the rest of the
+                # pattern still follows it
+                inner = self.sequence(av[1], _State())
+                self._absorb(seq, inner)
+                part = _Part(weight=max(1, inner.worst),
+                             unbounded_inside=inner.unbounded_inside, look=True)
+            elif op is ops["GROUPREF"] or op is ops["GROUPREF_EXISTS"]:
+                raise _BudgetError("backreferences and conditionals are not allowed")
+            elif op in _REPEAT_OPS:
+                part = self._repeat(av, state, seq, here_at_end)
+                if part.cap == _UNBOUNDED or (part.cap is not None and part.cap > 1):
+                    seq.repeats.append(part.cap)
+            else:
+                raise _BudgetError("uses a regex construct the budget cannot analyze")
+            if not part.folded:
+                state.last_here = here_at_end
+                self._fold(state, part)
+            if not seq.first_done:
+                seq.first = _merge(seq.first, part.first)
+                seq.first_done = not part.nullable
+            seq.last = part.last if not part.nullable else _merge(part.last, seq.last)
+            seq.nullable = seq.nullable and part.nullable
+            seq.worst = max(seq.worst, state.choices)
+            seq.variable = seq.variable or part.cap is not None \
+                or part.unbounded_inside
+            seq.unbounded_inside = seq.unbounded_inside \
+                or part.cap == _UNBOUNDED or part.unbounded_inside
+        return seq
+
+    @staticmethod
+    def _absorb(seq: _Seq, inner: _Seq) -> None:
+        """Fold what a nested sequence holds into its parent's inventory."""
+        seq.repeats += inner.repeats
+        seq.branches += inner.branches
+        seq.variable = seq.variable or inner.variable
+        seq.unbounded_inside = seq.unbounded_inside or inner.unbounded_inside
+        seq.worst = max(seq.worst, inner.worst)
+
+    def _fold(self, state: _State, part: _Part) -> None:
+        """Carry the chain state over one element; raises when a chain, or
+        the way the pattern starts, leaves the budget."""
+        if part.look:
+            # re-run for every combination that reaches it
+            state.unbounded += 1 if part.unbounded_inside else 0
+            state.choices *= part.weight
+        else:
+            unbounded = part.cap == _UNBOUNDED or part.unbounded_inside
+            variable = part.cap is not None or part.unbounded_inside
+            nothing_follows = state.at_end and state.last_here
+            if unbounded and not state.defer_leading and not nothing_follows \
+                    and not state.anchored and (
+                        state.mandatory is _EMPTY
+                        or _intersects(state.mandatory, part.first)):
+                raise _BudgetError(
+                    "an unbounded repeat that can start at (almost) any "
+                    "position is quadratic on long lines (as in \\w+x): "
+                    "anchor the pattern with ^ or \\b, or put a character "
+                    "it cannot match in front of it")
+            if not part.nullable and not _intersects(part.first, state.tail):
+                state.unbounded, state.choices = 0, 1     # a new chain starts
+            state.unbounded += 1 if unbounded else 0
+            bounded = part.cap is not None and part.cap != _UNBOUNDED
+            state.choices *= part.weight * (part.cap + 1 if bounded else 1)
+            state.tail = part.last if not part.nullable else _merge(part.last, state.tail)
+            if not part.nullable:
+                state.mandatory = part.last
+        if state.unbounded > 1:
+            raise _BudgetError("two unbounded repeats can consume the same "
+                               "characters (as in a*a* or \\w+\\s*\\w+): "
+                               "quadratic on long lines")
+        if state.choices > _CHOICE_BUDGET:
+            raise _BudgetError("variable repeats in a row make up to {} choices "
+                               "per position (budget {})".format(
+                                   state.choices, _CHOICE_BUDGET))
+
+    def _branch(self, branches: List[Any], state: _State, seq: _Seq,
+                at_end: bool) -> _Part:
+        """Analyze every alternative on its own copy of the path, then
+        merge: the worst alternative sets the chain, together they set the
+        character sets."""
+        incoming_mandatory = state.mandatory
+        first: Any = _EMPTY
+        last: Any = _EMPTY
+        tail: Any = _EMPTY
+        mandatory: Any = _EMPTY
+        nullable = False
+        anchored = True
+        choices = 0
+        unbounded = 0
+        prefixes = []
+        for branch in branches:
+            path = state.copy()
+            path.at_end = at_end
+            inner = self.sequence(branch, path)
+            self._absorb(seq, inner)
+            first = _merge(first, inner.first)
+            last = _merge(last, inner.last)
+            nullable = nullable or inner.nullable
+            anchored = anchored and path.anchored
+            choices = max(choices, path.choices)
+            unbounded = max(unbounded, path.unbounded)
+            tail = _merge(tail, path.tail)
+            prefixes.append(_literal_prefix(branch))
+            if not inner.nullable:
+                mandatory = _merge(mandatory, path.mandatory)
+        seq.branches.append(prefixes)
+        state.unbounded, state.choices, state.anchored = unbounded, choices, anchored
+        state.tail = tail
+        state.mandatory = _merge(mandatory, incoming_mandatory) if nullable else mandatory
+        return _Part(first, last, nullable, folded=True)
+
+    def _repeat(self, av: Tuple[int, Any, Any], state: _State, seq: _Seq,
+                at_end: bool) -> _Part:
+        """Analyze one repeat: its body on a copy of the path, then the
+        nesting rules, then the repeat as one element of the parent chain."""
+        low, high, body = av
+        if high == _sre_constants.MAXREPEAT:
+            high = None
+        if high is not None and high > _REPEAT_MAX_COUNT:
+            raise _BudgetError("repeats more than {} times".format(_REPEAT_MAX_COUNT))
+        if high == 0:
+            return _Part()                          # matches empty: nothing to fold
+        body_state = state.copy()
+        body_state.at_end = at_end and high == 1    # a later iteration can fail
+        if high is None or high > 1:
+            body_state.defer_leading = True         # the nesting rules speak first
+        inner = self.sequence(body, body_state)
+        self._absorb(seq, inner)
+        if high is None or high > 1:                # the body can iterate
+            if inner.nullable:
+                raise _BudgetError("repeats a subexpression that can match the "
+                                   "empty string")
+            for prefixes in inner.branches:
+                pair = _ambiguous_pair(prefixes)
+                if pair:
+                    raise _BudgetError("alternatives under a repetition can start "
+                                       "alike ({}), as in (a|ab)+".format(pair))
+            if _intersects(inner.first, inner.last):
+                # a character can end one iteration and start the next, so
+                # every repeat of the body multiplies over the iterations
+                # (a delimited body, as in (?:\.a+)*, has forced boundaries)
+                if inner.unbounded_inside:
+                    raise _BudgetError("nested unbounded repetition (star height "
+                                       "> 1, as in (a+)+): the repeated group can "
+                                       "start and end with the same characters")
+                if inner.variable:
+                    raise _BudgetError("the repeated group can start and end with the "
+                                       "same characters, so its iterations can be "
+                                       "re-split (as in (?:a\\w{1,3})+)")
+        if low == high:
+            cap: Optional[int] = None               # a fixed count is not variable
+        elif high is None or high > _WIDE_REPEAT:
+            cap = _UNBOUNDED
+        else:
+            cap = high
+        return _Part(inner.first, inner.last, low == 0 or inner.nullable, cap,
+                     max(1, inner.worst), inner.unbounded_inside)
+
+
+def _budget_check(pattern: str, flags: int) -> None:
+    """Raise _BudgetError when *pattern* lies outside the complexity budget."""
+    if len(pattern) > _PATTERN_MAX_LEN:
+        raise _BudgetError("pattern is longer than {} characters".format(
+            _PATTERN_MAX_LEN))
+    if _paren_depth(pattern) > _PATTERN_MAX_DEPTH:
+        raise _BudgetError("groups nest deeper than {} levels".format(
+            _PATTERN_MAX_DEPTH))
+    try:
+        parsed = _sre_parser.parse(pattern, flags)
+    except re.error as exc:
+        raise _BudgetError("not a valid regex: {}".format(exc))
+    except (RecursionError, MemoryError):
+        raise _BudgetError("regex is too deeply nested to analyze")
+    ignorecase = bool(flags & re.IGNORECASE) or "(?i" in pattern.lower()
+    dotall = bool(flags & re.DOTALL) or "(?s" in pattern.lower()
+    _Analyzer(ignorecase, dotall).sequence(parsed, _State(at_end=True))
+
+
+def _parse_flags(value: Any) -> int:
+    """``"imsx"`` subset -> re flags; anything else is a ValueError."""
+    if value is None or value == "":
+        return 0
+    if not isinstance(value, str) or not value or len(set(value)) != len(value) \
+            or any(ch not in "imsx" for ch in value):
+        raise ValueError('flags must be a subset of "imsx", e.g. "i"')
+    bits = 0
+    for letter, name in _FLAG_BITS:
+        if letter in value:
+            bits |= getattr(re, name)
+    return bits
+
+
+def _clean_hint(value: Any) -> str:
+    """Validate a rule hint; control and invisible characters are removed so
+    a rules file cannot steer the terminal through the rules/explain output."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("hint must be a non-empty string")
+    hint = _CONTROL_CHARS_RE.sub("", value).strip()
+    if not hint:
+        raise ValueError("hint is empty once control characters are removed")
+    return hint[:_HINT_MAX_LEN]
+
+
+def _load_rules_file(path: str) -> List[Rule]:
+    """Parse and validate one rules file; raises ValueError (or OSError) for
+    the first problem found — the caller then rejects the file as a whole."""
+    with open(path, "rb") as fh:
+        data = json.loads(fh.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    items = data.get("rules")
+    if not isinstance(items, list):
+        raise ValueError('"rules" must be a list')
+    if len(items) > _RULES_MAX_PER_FILE:
+        raise ValueError("more than {} rules".format(_RULES_MAX_PER_FILE))
+    builtin_ids = {rule[0] for rule in _RULES}
+    out: List[Rule] = []
+    seen: set = set()
+    for index, item in enumerate(items, 1):
+        where = "rule {}".format(index)
+        if not isinstance(item, dict):
+            raise ValueError("{}: not a JSON object".format(where))
+        unknown = sorted(set(item) - _RULE_KEYS)
+        if unknown:
+            raise ValueError("{}: unknown key(s): {}".format(where, ", ".join(unknown)))
+        rule_id = item.get("id")
+        if not isinstance(rule_id, str) or len(rule_id) > 40 \
+                or not _RULE_ID_RE.match(rule_id):
+            raise ValueError("{}: id must be lowercase words joined by single "
+                             "hyphens, at most 40 characters".format(where))
+        where = "rule '{}'".format(rule_id)
+        if rule_id in builtin_ids:
+            raise ValueError("{}: a built-in rule id; custom rules can only "
+                             "add, never replace or relax".format(where))
+        if rule_id in seen:
+            raise ValueError("{}: duplicate id in this file".format(where))
+        seen.add(rule_id)
+        if item.get("severity") not in SEVERITIES:
+            raise ValueError("{}: severity must be one of {}".format(
+                where, ", ".join(SEVERITIES)))
+        pattern = item.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("{}: pattern must be a non-empty string".format(where))
+        hint = _clean_hint(item.get("hint"))
+        flags = _parse_flags(item.get("flags"))
+        try:
+            _budget_check(pattern, flags)
+            compiled = re.compile(pattern, flags)
+        except _BudgetError as exc:
+            raise ValueError("{}: {}".format(where, exc))
+        except (re.error, RecursionError, MemoryError, OverflowError) as exc:
+            raise ValueError("{}: regex does not compile: {}".format(where, exc))
+        if compiled.search("") is not None:
+            raise ValueError("{}: the pattern matches the empty string — it "
+                             "would flag every line".format(where))
+        out.append((rule_id, item["severity"], compiled, hint))
+    return out
+
+
+@dataclass
+class Ruleset:
+    """The rules an audit runs with: the built-in ones first, then the custom
+    ones in load order (home file, then each --rules file). ``sources`` maps
+    a custom rule id to the file it came from; ``warnings`` holds one line
+    per rejected file."""
+
+    rules: List[Rule]
+    sources: Dict[str, str]
+    warnings: List[str]
+
+    @property
+    def custom_ids(self) -> List[str]:
+        """Ids of the custom rules, in order."""
+        return list(self.sources)
+
+
+def load_rules(files: Sequence[str] = (), home: Optional[str] = None) -> Ruleset:
+    """Built-in rules plus the custom ones from *files* (in order) and the
+    auto-discovered ``~/.ctxtrim-rules.json`` (in *home*, default: the
+    current user's home directory).
+
+    Rules file format (only ``flags`` is optional)::
+
+        {"rules": [
+            {"id": "internal-endpoint", "severity": "high",
+             "pattern": "https?://[a-z0-9.-]*\\\\.internal\\\\b",
+             "hint": "Points at an internal host", "flags": "i"}]}
+
+    Guarantees:
+
+    * Additive only — a custom id may not be a built-in id. A later file
+      replaces an earlier *custom* rule with the same id (``--rules`` beats
+      the home file), never a built-in one.
+    * A file is validated as a whole. Any problem — not UTF-8 or JSON, an
+      unknown key, a bad id, an invalid regex, a regex outside the
+      complexity budget, a pattern that matches the empty string — rejects
+      the entire file with a warning and the audit runs without it. Nothing
+      is fatal and nothing is loaded partially.
+    * Only the home directory is searched automatically, never the current
+      directory: a repository whose content you audit must not get to pick
+      the regexes that run on it. Project rules are an explicit opt-in
+      (``--rules ./.ctxtrim-rules.json``).
+    """
+    if home is None:
+        home = os.path.expanduser("~")
+    discovered = os.path.join(home, RULES_FILENAME)
+    paths = [discovered] if os.path.isfile(discovered) else []
+    paths.extend(os.path.expanduser(given) for given in files)
+    custom: List[Rule] = []
+    sources: Dict[str, str] = {}
+    warnings: List[str] = []
+    for path in paths:
+        message = ""
+        try:
+            loaded = _load_rules_file(path)
+        except FileNotFoundError:
+            loaded, message = None, "no such file"
+        except (OSError, ValueError, RecursionError) as exc:
+            loaded, message = None, str(exc) or exc.__class__.__name__
+        if loaded is None:
+            warnings.append("ignoring rules file {}: {}".format(path, message))
+            continue
+        ids = {rule[0] for rule in loaded}
+        if len(set(sources) - ids | ids) > _RULES_MAX_TOTAL:
+            warnings.append("ignoring rules file {}: more than {} custom rules "
+                            "in total".format(path, _RULES_MAX_TOTAL))
+            continue
+        for rule in loaded:
+            custom = [kept for kept in custom if kept[0] != rule[0]]
+            custom.append(rule)
+            sources.pop(rule[0], None)
+            sources[rule[0]] = path
+    return Ruleset(rules=_RULES + custom, sources=sources, warnings=warnings)
 
 
 # ---------------------------------------------------------------- redaction
@@ -1436,13 +3520,21 @@ def allocate_pairs(names: List[str], needs: List[int], total: int,
 Each record is a JSON line whose `hash` covers the record plus the previous
 record's hash (blockchain-style chain). Anyone can later re-verify that no
 record was silently edited or removed, with stdlib only.
+
+Honest limit — the tail: the chain proves every *present* record links back
+to the genesis, so an edit or an insertion anywhere is caught; deleting the
+last records, though, leaves a shorter and perfectly valid chain. Pin the
+head somewhere else and check it with ``verify --expect-head SEQ/HASH``:
+every verification reports the chain ``head`` (``{"seq", "hash"}`` of the
+last record; the genesis, seq 0, for an empty journal).
 """
 
 import hashlib
 import json
 import os
+import sys
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 GENESIS = "0" * 64
 
@@ -1457,6 +3549,13 @@ def _entry_hash(entry: Dict[str, Any], prev_hash: str) -> str:
     return hashlib.sha256(_canon(payload).encode("utf-8")).hexdigest()
 
 
+def _broken(records: int, reason: str, broken_at: Any = None) -> Dict[str, Any]:
+    """A failed verification. ``head`` is None: nothing can be pinned on a
+    chain that is not intact."""
+    return {"ok": False, "records": records, "broken_at": broken_at,
+            "reason": reason, "head": None}
+
+
 class Journal:
     """Append-only JSONL journal with a SHA-256 hash chain."""
 
@@ -1466,27 +3565,39 @@ class Journal:
         self.path = path
         self._prev: Optional[str] = None
         self._seq = 0
+        self._open_tail = False  # file ends without a newline (torn write)
 
     def _load_tail(self) -> None:
         """Recompute chain position from the file (idempotent appends)."""
         self._prev = GENESIS
         self._seq = 0
+        self._open_tail = False
+        last = ""
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 for line in fh:
+                    last = line
                     line = line.strip()
                     if not line:
                         continue
                     rec = json.loads(line)
+                    if not isinstance(rec, dict):
+                        raise ValueError(
+                            "{}: a journal record is not a JSON object; "
+                            "refusing to append".format(self.path))
                     self._seq = int(rec.get("seq", self._seq + 1))
                     self._prev = str(rec.get("hash", self._prev))
         except FileNotFoundError:
-            pass
+            return
+        self._open_tail = bool(last) and not last.endswith("\n")
 
     def append(self, kind: str, params: Optional[Dict[str, Any]] = None,
                input_sha256: str = "", output_sha256: str = "",
                extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Append one hash-chained journal entry and return it."""
+        """Append one hash-chained journal entry and return it.
+
+        The returned record's ``seq`` and ``hash`` are the new chain head —
+        the value to pin with ``verify --expect-head``."""
         if self._prev is None:
             self._load_tail()
         assert self._prev is not None
@@ -1505,6 +3616,16 @@ class Journal:
         rec["prev_hash"] = self._prev
         rec["hash"] = _entry_hash(entry, self._prev)
         with open(self.path, "a", encoding="utf-8") as fh:
+            if self._open_tail:
+                # A crash can leave the last record complete but without its
+                # newline. Appending straight after it would glue two records
+                # onto one line and break the chain for good, so close the
+                # line first (no record byte changes) and say so.
+                fh.write("\n")
+                print("ctxtrim warning: {} did not end with a newline (torn "
+                      "write?); closed the last record's line before "
+                      "appending".format(self.path), file=sys.stderr)
+                self._open_tail = False
             fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True,
                                 separators=(",", ":")) + "\n")
             fh.flush()
@@ -1514,36 +3635,43 @@ class Journal:
         return rec
 
 
-def _verify_records(records: List[str]) -> Dict[str, Any]:
-    """Hash-chain check over already-read JSONL lines.
+def _verify_records(records: Iterable[Any]) -> Dict[str, Any]:
+    """Hash-chain check over the journal's lines (str, or raw bytes as read
+    from the file — decoded strictly, so a torn multi-byte character is
+    reported as a broken chain instead of a traceback).
 
-    The result also carries ``head`` — {seq, hash} of the last record the
-    chain could verify, or None when the journal is empty or broken before
-    its first record — so callers can pin or print the chain head."""
+    Returns {"ok": bool, "records": int, "broken_at": seq or None,
+             "reason": str, "head": {"seq", "hash"} or None}.
+    """
     prev = GENESIS
     count = 0
-    head: Optional[Dict[str, Any]] = None
+    head: Optional[Dict[str, Any]] = {"seq": 0, "hash": GENESIS}
     for line in records:
+        if isinstance(line, bytes):
+            try:
+                line = line.decode("utf-8")
+            except UnicodeDecodeError:
+                return _broken(count + 1,
+                               "not valid UTF-8 (torn write or a foreign encoding)")
         line = line.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
         except ValueError:
-            return {"ok": False, "records": count + 1, "broken_at": None,
-                    "reason": "not valid JSON", "head": head}
+            return _broken(count + 1, "not valid JSON")
+        if not isinstance(rec, dict):
+            return _broken(count + 1, "record is not a JSON object")
         count += 1
         claimed = rec.pop("hash", None)
         expected = _entry_hash(rec, prev)
         if claimed != expected:
-            return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "hash mismatch (record edited)", "head": head}
+            return _broken(count, "hash mismatch (record edited)", rec.get("seq"))
         if rec.get("prev_hash") != prev:
-            return {"ok": False, "records": count, "broken_at": rec.get("seq"),
-                    "reason": "prev_hash mismatch (record inserted/removed)",
-                    "head": head}
+            return _broken(count, "prev_hash mismatch (record inserted/removed)",
+                           rec.get("seq"))
         prev = claimed
-        head = {"seq": rec.get("seq", count), "hash": claimed}
+        head = {"seq": rec.get("seq"), "hash": claimed}
     return {"ok": True, "records": count, "broken_at": None, "reason": "",
             "head": head}
 
@@ -1552,9 +3680,10 @@ def verify(path: str) -> Dict[str, Any]:
     """Walk the journal and check the hash chain end-to-end.
 
     Returns {"ok": bool, "records": int, "broken_at": seq or None,
-             "reason": str or ""}.
+             "reason": str, "head": {"seq", "hash"} — the pinned point for
+             ``verify --expect-head`` (None when the chain is broken)}.
     """
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "rb") as fh:
         return _verify_records(fh.readlines())
 
 
@@ -1566,7 +3695,8 @@ def verify_text(content: str) -> Dict[str, Any]:
 
 def stats(path: str) -> Dict[str, Any]:
     """Summarize a journal without checking it: record count, per-kind
-    histogram, first/last timestamps, seq range."""
+    histogram, first/last timestamps, seq range. Raises ValueError when a
+    line is not JSON or a record is not a JSON object."""
     kinds: Dict[str, int] = {}
     count = 0
     first_ts = ""
@@ -1579,6 +3709,8 @@ def stats(path: str) -> Dict[str, Any]:
             if not line:
                 continue
             rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError("record {} is not a JSON object".format(count + 1))
             count += 1
             kind = str(rec.get("kind", "?"))
             kinds[kind] = kinds.get(kind, 0) + 1
@@ -1998,6 +4130,9 @@ PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 SERVER_INFO = {"name": "ctxtrim", "version": __version__}
 
+# the rules of this server process, loaded on first use (see _active_rules)
+_RULESET: Optional[Ruleset] = None
+
 TOOLS = [
     {
         "name": "ctxtrim_shrink",
@@ -2105,13 +4240,31 @@ def _tool_shrink(args: Dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False)
 
 
+def _active_rules() -> Ruleset:
+    """The audit rules of this server process: the built-ins plus the user's
+    own ~/.ctxtrim-rules.json, loaded once (the current directory is never
+    searched — an MCP server often starts inside someone else's repo)."""
+    global _RULESET
+    if _RULESET is None:
+        _RULESET = load_rules()
+        for warning in _RULESET.warnings:
+            print("ctxtrim warning: {}".format(warning), file=sys.stderr)  # never stdout
+    return _RULESET
+
+
 def _tool_audit(args: Dict[str, Any]) -> str:
-    findings = audit(args["text"], min_severity=args.get("min_severity", "low"))
-    return json.dumps({
+    ruleset = _active_rules()
+    findings, _suppressed = audit_detailed(
+        args["text"], min_severity=args.get("min_severity", "low"),
+        rules=ruleset.rules)
+    report: Dict[str, Any] = {
         "risk_score": risk_score(findings),
         "findings": [f.as_dict() for f in findings],
         "note": "heuristics only - not a guarantee",
-    }, ensure_ascii=False)
+    }
+    if ruleset.custom_ids:
+        report["custom_rules"] = ruleset.custom_ids
+    return json.dumps(report, ensure_ascii=False)
 
 
 def _tool_split(args: Dict[str, Any]) -> str:
@@ -2203,11 +4356,24 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def serve(stdin: Optional[IO[str]] = None,
           stdout: Optional[IO[str]] = None) -> int:
-    """Serve MCP over newline-delimited JSON-RPC on stdio until EOF."""
-    fin = stdin if stdin is not None else sys.stdin
-    fout = stdout if stdout is not None else sys.stdout
-    for line in fin:
-        line = line.strip()
+    """Serve MCP over newline-delimited JSON-RPC on stdio until EOF.
+
+    On the process's own stdio the byte layer is used directly: UTF-8 both
+    ways and LF-terminated lines, whatever the console code page is. (A
+    text-mode stdio on a cp936 Windows used to decode the client's UTF-8 as
+    GBK and answer in GBK, silently corrupting every non-ASCII character.)
+    Explicit *stdin* / *stdout* streams are used exactly as given.
+    """
+    raw_in = stdin is None and getattr(sys.stdin, "buffer", None) is not None
+    raw_out = stdout is None and getattr(sys.stdout, "buffer", None) is not None
+    fin: Any = sys.stdin.buffer if raw_in else (
+        stdin if stdin is not None else sys.stdin)
+    fout: Any = sys.stdout.buffer if raw_out else (
+        stdout if stdout is not None else sys.stdout)
+    if fin is None or fout is None:
+        return 1  # stdio closed before start: nothing can be served
+    for raw in fin:
+        line = raw.decode("utf-8", "replace").strip() if raw_in else raw.strip()
         if not line:
             continue
         try:
@@ -2218,7 +4384,12 @@ def serve(stdin: Optional[IO[str]] = None,
         else:
             resp = _dispatch(msg)
         if resp is not None:
-            fout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            payload = json.dumps(resp, ensure_ascii=False) + "\n"
+            if raw_out:
+                sys.stdout.flush()  # keep the text layer's output in order
+                fout.write(payload.encode("utf-8", "replace"))
+            else:
+                fout.write(payload)
             fout.flush()
     return 0
 
@@ -2255,6 +4426,13 @@ SUBCOMMANDS = ("shrink", "why", "audit", "redact", "verify", "rules",
 _WRITE_HELP = (
     "also write the result to FILE (UTF-8, line endings kept; stdout keeps "
     "receiving the output as usual)")
+
+_RULES_HELP = (
+    "add custom audit rules from FILE (JSON; repeatable). Additive only and "
+    "checked: a rule that replaces a built-in, an invalid regex or one "
+    "outside the complexity budget gets the whole file ignored with a "
+    "warning. ~/.ctxtrim-rules.json is picked up automatically; the current "
+    "directory never is — pass its file explicitly")
 
 _DEFAULT_OVERVIEW = """
 ctxtrim {version} — deterministic context middleware for coding agents.
@@ -2443,11 +4621,11 @@ def _read_input(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
-def _print_preview(text: str, limit: int) -> None:
+def _print_preview(text: str, limit: int) -> str:
     """Show the first *limit* and the last *limit* lines — the tail is
     where errors live. Lines keep their original line endings (CRLF input
     stays CRLF) and ctxtrim's own marker line follows the last line's
-    ending; nothing else is added or removed."""
+    ending; nothing else is added or removed. Returns that line ending."""
     lines = text.splitlines(keepends=True)
     total = len(lines)
     nl = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
@@ -2457,13 +4635,14 @@ def _print_preview(text: str, limit: int) -> None:
             _write_stdout(nl)
         _print_line("[ctxtrim preview: all {} lines shown — full text hashed "
                     "below]".format(total), nl)
-        return
+        return nl
     _write_stdout("".join(lines[:limit]))
     _print_line("[ctxtrim preview: {} of {} lines (first {} + last {}) — "
                 "full text hashed below]".format(limit * 2, total, limit, limit), nl)
     _write_stdout("".join(lines[-limit:]))
     if not lines[-1].endswith("\n"):
         _write_stdout(nl)
+    return nl
 
 
 def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None:
@@ -2741,6 +4920,19 @@ def _stream_preflight(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def _load_audit_rules(args: argparse.Namespace) -> Ruleset:
+    """The rules this command audits with: the built-ins, the user's own
+    ~/.ctxtrim-rules.json and every --rules FILE (repeatable; a later file
+    wins for the same custom id). A rejected file warns on stderr and the
+    audit runs without it — audit.load_rules() explains why the current
+    directory is never searched."""
+    ruleset = load_rules(getattr(args, "rules", None) or [])
+    if not getattr(args, "quiet", False):
+        for warning in ruleset.warnings:
+            print("ctxtrim warning: {}".format(warning), file=sys.stderr)
+    return ruleset
+
+
 def _cmd_shrink(args: argparse.Namespace) -> int:
     if args.compact and not args.json:
         print("error: --compact needs --json", file=sys.stderr)
@@ -2797,7 +4989,8 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
 
     # optional safety gate: audit the input before anything enters a context
     if args.audit or args.max_risk is not None:
-        findings = audit(text)
+        findings, _suppressed = audit_detailed(
+            text, rules=_load_audit_rules(args).rules)
         score = risk_score(findings)
         if not args.quiet:
             print("ctxtrim audit: risk score {}/100 ({})".format(
@@ -2908,8 +5101,8 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
 
 def _print_shrink_text(text: str, args: argparse.Namespace) -> None:
     if args.preview is not None:
-        _print_preview(text, args.preview)
-        _print_line("output sha256: {}".format(_sha256(text)))
+        nl = _print_preview(text, args.preview)
+        _print_line("output sha256: {}".format(_sha256(text)), nl)
     else:
         _write_stdout(text)  # byte-exact: no appended newline, no translation
 
@@ -2929,10 +5122,12 @@ def _wrap_untrusted(text: str, label: str) -> str:
     begin = "[ctxtrim untrusted begin {0} sha256:{1} lines:{2}]".format(
         label, _sha256(text)[:16], body_lines)
     end = "[ctxtrim untrusted end {0}]".format(label)
-    out = begin + "\n" + text
+    # the frame follows the body's line endings (CRLF body, CRLF frame)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    out = begin + nl + text
     if not out.endswith("\n"):
-        out += "\n"
-    return out + end + "\n"
+        out += nl
+    return out + end + nl
 
 
 def _stream_line(raw: str, crlf: Dict[str, bool]) -> str:
@@ -3043,29 +5238,32 @@ def _explain_line(line: str) -> str:
     return clean
 
 
-def _explain_finding(text: str, findings: List[Any], index: int) -> int:
+def _explain_finding(text: str, findings: List[Any], index: int,
+                     ruleset: Ruleset) -> int:
     """`audit --explain N`: context, rule detail and hint for the Nth
     finding (1-based output order). Lines are sanitized so a hostile log
     cannot fake the explanation; all hit lines are re-scanned from the
-    text (Finding.lines caps at 5)."""
+    text (Finding.lines caps at 5). Custom rules explain like built-ins,
+    with the file they came from."""
     if index < 1 or index > len(findings):
         print("error: --explain N is out of range: this report has {} "
               "finding(s), asked for {}".format(len(findings), index),
               file=sys.stderr)
         return 3
     f = findings[index - 1]
-    rule = next((r for r in rules_table() if r["id"] == f.rule), None)
-    regex_src = next((src for rid, src in rule_patterns() if rid == f.rule), "")
+    rule = next((r for r in rules_table(ruleset.rules) if r["id"] == f.rule), None)
+    regex_src = next((src for rid, src in rule_patterns(ruleset.rules)
+                      if rid == f.rule), "")
     print("finding {} of {} — [{}] {}".format(
         index, len(findings), f.severity.upper(), f.rule))
-    hit_lines = all_hit_lines(text, f.rule)
+    hit_lines = all_hit_lines(text, f.rule, ruleset.rules)
     shown_lines = hit_lines[:200]
     more = len(hit_lines) - len(shown_lines)
     print("hits: {} occurrence(s) on line(s): {}{}".format(
         f.count, ",".join(map(str, shown_lines)),
         " …+{} more".format(more) if more > 0 else ""))
     print("hint: {}".format(f.hint))
-    print("regex: {}".format(regex_src))
+    print("regex: {}".format(sanitize_text(regex_src)))
     all_lines = text.split("\n")
     shown = 0
     for n in shown_lines:
@@ -3083,6 +5281,9 @@ def _explain_finding(text: str, findings: List[Any], index: int) -> int:
     if rule:
         print("severity: {} | this rule is reported by `ctxtrim rules` too".format(
             rule["severity"]))
+    if f.rule in ruleset.sources:
+        print("source: custom rule from {}".format(
+            sanitize_text(ruleset.sources[f.rule])))
     return 0
 
 
@@ -3108,18 +5309,27 @@ def _sarif_uri(path: Optional[str]) -> str:
 
 
 def _sarif_report(args: argparse.Namespace, text: str,
-                  findings: List[Any], suppressed: int) -> Dict[str, Any]:
+                  findings: List[Any], suppressed: int,
+                  ruleset: Ruleset) -> Dict[str, Any]:
     """SARIF 2.1.0 view of an audit run. $schema is a plain string (no
     network fetch); rule ids are prefixed ctxtrim/; message text is
     sanitized; artifact URIs are forward-slash + percent-encoded and every
-    hit line gets its own location. Exit-code semantics are unchanged."""
-    rules_rows = rules_table()
-    rules_json = [{
-        "id": "ctxtrim/" + r["id"],
-        "shortDescription": {"text": r["hint"]},
-        "defaultConfiguration": {"level": SEVERITY_TO_SARIF[r["severity"]]},
-        "properties": {"severity": r["severity"]},
-    } for r in rules_rows]
+    hit line gets its own location. Custom rules appear like built-ins
+    (properties.source = "custom"). Exit-code semantics are unchanged."""
+    rules_rows = rules_table(ruleset.rules)
+
+    def rule_json(r: Dict[str, Any]) -> Dict[str, Any]:
+        props: Dict[str, Any] = {"severity": r["severity"]}
+        if r["id"] in ruleset.sources:
+            props["source"] = "custom"
+        return {
+            "id": "ctxtrim/" + r["id"],
+            "shortDescription": {"text": r["hint"]},
+            "defaultConfiguration": {"level": SEVERITY_TO_SARIF[r["severity"]]},
+            "properties": props,
+        }
+
+    rules_json = [rule_json(r) for r in rules_rows]
     uri = _sarif_uri(getattr(args, "path", None))
     results = []
     for f in findings:
@@ -3127,7 +5337,7 @@ def _sarif_report(args: argparse.Namespace, text: str,
         locations = [{"physicalLocation": {
             "artifactLocation": {"uri": uri},
             "region": {"startLine": line},
-        }} for line in (all_hit_lines(text, f.rule) or [1])]
+        }} for line in (all_hit_lines(text, f.rule, ruleset.rules) or [1])]
         results.append({
             "ruleId": "ctxtrim/" + f.rule,
             "ruleIndex": idx,
@@ -3137,6 +5347,11 @@ def _sarif_report(args: argparse.Namespace, text: str,
                     f.rule, f.count, ",".join(map(str, f.lines))))},
             "locations": locations,
         })
+    run_props: Dict[str, Any] = {"suppressed": suppressed}
+    if ruleset.custom_ids:
+        run_props["custom_rules"] = ruleset.custom_ids
+    if ruleset.warnings:
+        run_props["rules_warnings"] = list(ruleset.warnings)
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -3148,7 +5363,7 @@ def _sarif_report(args: argparse.Namespace, text: str,
                 "rules": rules_json,
             }},
             "results": results,
-            "properties": {"suppressed": suppressed},
+            "properties": run_props,
         }],
     }
 
@@ -3170,16 +5385,18 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     text = _read_input(args)
     if text is None:
         return 3
-    findings, suppressed = audit_detailed(text, min_severity=args.min_severity)
+    ruleset = _load_audit_rules(args)
+    findings, suppressed = audit_detailed(text, min_severity=args.min_severity,
+                                          rules=ruleset.rules)
     score = risk_score(findings)
     label = risk_label(score)
     if args.explain is not None:
-        code = _explain_finding(text, findings, args.explain)
+        code = _explain_finding(text, findings, args.explain, ruleset)
         if code:
             return code
     elif args.sarif:
-        _print_line(_dump_json(_sarif_report(args, text, findings, suppressed),
-                         args.compact))
+        _print_line(_dump_json(_sarif_report(args, text, findings, suppressed,
+                                             ruleset), args.compact))
     elif args.json:
         report: Dict[str, Any] = {
             "path": args.path or "<stdin>",
@@ -3188,6 +5405,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             "findings": [f.as_dict() for f in findings],
             "suppressed_hits": suppressed,
         }
+        if ruleset.custom_ids:
+            report["custom_rules"] = ruleset.custom_ids
+        if ruleset.warnings:
+            report["rules_warnings"] = list(ruleset.warnings)
         encoding = _encoding_arg(args)
         if encoding:
             report["encoding"] = encoding
@@ -3200,6 +5421,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             print("  [{}] {} x{} lines={} — {}".format(
                 f.severity.upper(), f.rule, f.count,
                 ",".join(map(str, f.lines))[:60], f.hint))
+        if ruleset.custom_ids:
+            print("custom rule(s) active: {}".format(", ".join(ruleset.custom_ids)))
         if suppressed and args.show_suppressed:
             print("suppressed by ctxtrim:ignore: {} hit(s)".format(suppressed))
         elif suppressed:
@@ -3335,18 +5558,28 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     if args.compact and not args.json:
         print("error: --compact needs --json", file=sys.stderr)
         return 2
-    table = rules_table()
+    ruleset = _load_audit_rules(args)
+    table = rules_table(ruleset.rules)
     if args.json:
-        _print_line(_dump_json({"ctxtrim_version": __version__, "rules": table},
-                         args.compact))
+        report: Dict[str, Any] = {"ctxtrim_version": __version__, "rules": table}
+        if ruleset.custom_ids:
+            report["custom_rules"] = ruleset.custom_ids
+        if ruleset.warnings:
+            report["rules_warnings"] = list(ruleset.warnings)
+        _print_line(_dump_json(report, args.compact))
         return 0
     print("{:<24}{:<10}{}".format("rule", "severity", "hint"))
     print("-" * 78)
     for r in table:
-        print("{:<24}{:<10}{}".format(r["id"], r["severity"], r["hint"]))
+        mark = " *" if r["id"] in ruleset.sources else ""   # custom rule
+        print("{:<24}{:<10}{}".format(r["id"] + mark, r["severity"], r["hint"]))
     print("-" * 78)
-    print("{} rule(s); heuristics only — not a guarantee. "
-          "Suppress per line with ctxtrim:ignore".format(len(table)))
+    print("{} rule(s){}; heuristics only — not a guarantee. "
+          "Suppress per line with ctxtrim:ignore".format(
+              len(table), " ({} custom)".format(len(ruleset.custom_ids))
+              if ruleset.custom_ids else ""))
+    for rule_id in ruleset.custom_ids:
+        print("  * {} <- {}".format(rule_id, sanitize_text(ruleset.sources[rule_id])))
     return 0
 
 
@@ -3642,6 +5875,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="directory mode: skip files larger than this (default 20)")
     sp.add_argument("--journal", default=None,
                     help="append a tamper-evident record to this JSONL journal")
+    sp.add_argument("--rules", action="append", default=None, metavar="FILE",
+                    help="with --audit / --max-risk: " + _RULES_HELP)
     sp.set_defaults(func=_cmd_shrink)
 
     ap = sub.add_parser("audit", help="heuristic prompt-injection / safety scan")
@@ -3665,6 +5900,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --json: one-line output (json.loads-equal)")
     ap.add_argument("--encoding", default=None, metavar="CODEC",
                     help="explicit opt-in input transcode, e.g. gbk")
+    ap.add_argument("--rules", action="append", default=None, metavar="FILE",
+                    help=_RULES_HELP)
     ap.set_defaults(func=_cmd_audit)
 
     wp = sub.add_parser("why", help="explain strategy by strategy why the "
@@ -3723,7 +5960,9 @@ def build_parser() -> argparse.ArgumentParser:
     tup = sub.add_parser("rules", help="list all audit rules (id, severity, hint)")
     tup.add_argument("--json", action="store_true")
     tup.add_argument("--compact", action="store_true",
-                    help="with --json: one-line output (json.loads-equal)")
+                     help="with --json: one-line output (json.loads-equal)")
+    tup.add_argument("--rules", action="append", default=None, metavar="FILE",
+                     help=_RULES_HELP)
     tup.set_defaults(func=_cmd_rules)
 
     gp = sub.add_parser("split", help="share one budget across several files")

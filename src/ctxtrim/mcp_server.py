@@ -19,14 +19,17 @@ import sys
 from typing import Any, Dict, IO, List, Optional
 
 from . import __version__
-from .audit import audit, redact, risk_score
+from .audit import Ruleset, audit_detailed, load_rules, redact, risk_score
 from .budget import allocate_pairs
 from .journal import verify_text as journal_verify_text
-from .strategies import compress
+from .strategies import compress, compress_to_token_budget
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 SERVER_INFO = {"name": "ctxtrim", "version": __version__}
+
+# the rules of this server process, loaded on first use (see _active_rules)
+_RULESET: Optional[Ruleset] = None
 
 TOOLS = [
     {
@@ -135,13 +138,31 @@ def _tool_shrink(args: Dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False)
 
 
+def _active_rules() -> Ruleset:
+    """The audit rules of this server process: the built-ins plus the user's
+    own ~/.ctxtrim-rules.json, loaded once (the current directory is never
+    searched — an MCP server often starts inside someone else's repo)."""
+    global _RULESET
+    if _RULESET is None:
+        _RULESET = load_rules()
+        for warning in _RULESET.warnings:
+            print("ctxtrim warning: {}".format(warning), file=sys.stderr)  # never stdout
+    return _RULESET
+
+
 def _tool_audit(args: Dict[str, Any]) -> str:
-    findings = audit(args["text"], min_severity=args.get("min_severity", "low"))
-    return json.dumps({
+    ruleset = _active_rules()
+    findings, _suppressed = audit_detailed(
+        args["text"], min_severity=args.get("min_severity", "low"),
+        rules=ruleset.rules)
+    report: Dict[str, Any] = {
         "risk_score": risk_score(findings),
         "findings": [f.as_dict() for f in findings],
         "note": "heuristics only - not a guarantee",
-    }, ensure_ascii=False)
+    }
+    if ruleset.custom_ids:
+        report["custom_rules"] = ruleset.custom_ids
+    return json.dumps(report, ensure_ascii=False)
 
 
 def _tool_split(args: Dict[str, Any]) -> str:
@@ -233,11 +254,24 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def serve(stdin: Optional[IO[str]] = None,
           stdout: Optional[IO[str]] = None) -> int:
-    """Serve MCP over newline-delimited JSON-RPC on stdio until EOF."""
-    fin = stdin if stdin is not None else sys.stdin
-    fout = stdout if stdout is not None else sys.stdout
-    for line in fin:
-        line = line.strip()
+    """Serve MCP over newline-delimited JSON-RPC on stdio until EOF.
+
+    On the process's own stdio the byte layer is used directly: UTF-8 both
+    ways and LF-terminated lines, whatever the console code page is. (A
+    text-mode stdio on a cp936 Windows used to decode the client's UTF-8 as
+    GBK and answer in GBK, silently corrupting every non-ASCII character.)
+    Explicit *stdin* / *stdout* streams are used exactly as given.
+    """
+    raw_in = stdin is None and getattr(sys.stdin, "buffer", None) is not None
+    raw_out = stdout is None and getattr(sys.stdout, "buffer", None) is not None
+    fin: Any = sys.stdin.buffer if raw_in else (
+        stdin if stdin is not None else sys.stdin)
+    fout: Any = sys.stdout.buffer if raw_out else (
+        stdout if stdout is not None else sys.stdout)
+    if fin is None or fout is None:
+        return 1  # stdio closed before start: nothing can be served
+    for raw in fin:
+        line = raw.decode("utf-8", "replace").strip() if raw_in else raw.strip()
         if not line:
             continue
         try:
@@ -248,7 +282,12 @@ def serve(stdin: Optional[IO[str]] = None,
         else:
             resp = _dispatch(msg)
         if resp is not None:
-            fout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            payload = json.dumps(resp, ensure_ascii=False) + "\n"
+            if raw_out:
+                sys.stdout.flush()  # keep the text layer's output in order
+                fout.write(payload.encode("utf-8", "replace"))
+            else:
+                fout.write(payload)
             fout.flush()
     return 0
 

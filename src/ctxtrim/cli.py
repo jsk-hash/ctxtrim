@@ -22,7 +22,7 @@ import sys
 from typing import Any, Dict, Iterator, List, Optional
 
 from . import __version__
-from .audit import (SEVERITIES, all_hit_lines, audit, audit_detailed, redact_detailed, risk_label, risk_score, rule_patterns, rules_table)
+from .audit import (SEVERITIES, Ruleset, all_hit_lines, audit, audit_detailed, load_rules, redact_detailed, risk_label, risk_score, rule_patterns, rules_table)
 from .budget import allocate_pairs
 from .config import load_config
 from .journal import Journal, stats as journal_stats, verify
@@ -35,6 +35,13 @@ SUBCOMMANDS = ("shrink", "why", "audit", "redact", "verify", "rules",
 _WRITE_HELP = (
     "also write the result to FILE (UTF-8, line endings kept; stdout keeps "
     "receiving the output as usual)")
+
+_RULES_HELP = (
+    "add custom audit rules from FILE (JSON; repeatable). Additive only and "
+    "checked: a rule that replaces a built-in, an invalid regex or one "
+    "outside the complexity budget gets the whole file ignored with a "
+    "warning. ~/.ctxtrim-rules.json is picked up automatically; the current "
+    "directory never is — pass its file explicitly")
 
 _DEFAULT_OVERVIEW = """
 ctxtrim {version} — deterministic context middleware for coding agents.
@@ -223,11 +230,11 @@ def _read_input(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
-def _print_preview(text: str, limit: int) -> None:
+def _print_preview(text: str, limit: int) -> str:
     """Show the first *limit* and the last *limit* lines — the tail is
     where errors live. Lines keep their original line endings (CRLF input
     stays CRLF) and ctxtrim's own marker line follows the last line's
-    ending; nothing else is added or removed."""
+    ending; nothing else is added or removed. Returns that line ending."""
     lines = text.splitlines(keepends=True)
     total = len(lines)
     nl = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
@@ -237,13 +244,14 @@ def _print_preview(text: str, limit: int) -> None:
             _write_stdout(nl)
         _print_line("[ctxtrim preview: all {} lines shown — full text hashed "
                     "below]".format(total), nl)
-        return
+        return nl
     _write_stdout("".join(lines[:limit]))
     _print_line("[ctxtrim preview: {} of {} lines (first {} + last {}) — "
                 "full text hashed below]".format(limit * 2, total, limit, limit), nl)
     _write_stdout("".join(lines[-limit:]))
     if not lines[-1].endswith("\n"):
         _write_stdout(nl)
+    return nl
 
 
 def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None:
@@ -521,6 +529,19 @@ def _stream_preflight(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def _load_audit_rules(args: argparse.Namespace) -> Ruleset:
+    """The rules this command audits with: the built-ins, the user's own
+    ~/.ctxtrim-rules.json and every --rules FILE (repeatable; a later file
+    wins for the same custom id). A rejected file warns on stderr and the
+    audit runs without it — audit.load_rules() explains why the current
+    directory is never searched."""
+    ruleset = load_rules(getattr(args, "rules", None) or [])
+    if not getattr(args, "quiet", False):
+        for warning in ruleset.warnings:
+            print("ctxtrim warning: {}".format(warning), file=sys.stderr)
+    return ruleset
+
+
 def _cmd_shrink(args: argparse.Namespace) -> int:
     if args.compact and not args.json:
         print("error: --compact needs --json", file=sys.stderr)
@@ -577,7 +598,8 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
 
     # optional safety gate: audit the input before anything enters a context
     if args.audit or args.max_risk is not None:
-        findings = audit(text)
+        findings, _suppressed = audit_detailed(
+            text, rules=_load_audit_rules(args).rules)
         score = risk_score(findings)
         if not args.quiet:
             print("ctxtrim audit: risk score {}/100 ({})".format(
@@ -688,8 +710,8 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
 
 def _print_shrink_text(text: str, args: argparse.Namespace) -> None:
     if args.preview is not None:
-        _print_preview(text, args.preview)
-        _print_line("output sha256: {}".format(_sha256(text)))
+        nl = _print_preview(text, args.preview)
+        _print_line("output sha256: {}".format(_sha256(text)), nl)
     else:
         _write_stdout(text)  # byte-exact: no appended newline, no translation
 
@@ -709,10 +731,12 @@ def _wrap_untrusted(text: str, label: str) -> str:
     begin = "[ctxtrim untrusted begin {0} sha256:{1} lines:{2}]".format(
         label, _sha256(text)[:16], body_lines)
     end = "[ctxtrim untrusted end {0}]".format(label)
-    out = begin + "\n" + text
+    # the frame follows the body's line endings (CRLF body, CRLF frame)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    out = begin + nl + text
     if not out.endswith("\n"):
-        out += "\n"
-    return out + end + "\n"
+        out += nl
+    return out + end + nl
 
 
 def _stream_line(raw: str, crlf: Dict[str, bool]) -> str:
@@ -823,29 +847,32 @@ def _explain_line(line: str) -> str:
     return clean
 
 
-def _explain_finding(text: str, findings: List[Any], index: int) -> int:
+def _explain_finding(text: str, findings: List[Any], index: int,
+                     ruleset: Ruleset) -> int:
     """`audit --explain N`: context, rule detail and hint for the Nth
     finding (1-based output order). Lines are sanitized so a hostile log
     cannot fake the explanation; all hit lines are re-scanned from the
-    text (Finding.lines caps at 5)."""
+    text (Finding.lines caps at 5). Custom rules explain like built-ins,
+    with the file they came from."""
     if index < 1 or index > len(findings):
         print("error: --explain N is out of range: this report has {} "
               "finding(s), asked for {}".format(len(findings), index),
               file=sys.stderr)
         return 3
     f = findings[index - 1]
-    rule = next((r for r in rules_table() if r["id"] == f.rule), None)
-    regex_src = next((src for rid, src in rule_patterns() if rid == f.rule), "")
+    rule = next((r for r in rules_table(ruleset.rules) if r["id"] == f.rule), None)
+    regex_src = next((src for rid, src in rule_patterns(ruleset.rules)
+                      if rid == f.rule), "")
     print("finding {} of {} — [{}] {}".format(
         index, len(findings), f.severity.upper(), f.rule))
-    hit_lines = all_hit_lines(text, f.rule)
+    hit_lines = all_hit_lines(text, f.rule, ruleset.rules)
     shown_lines = hit_lines[:200]
     more = len(hit_lines) - len(shown_lines)
     print("hits: {} occurrence(s) on line(s): {}{}".format(
         f.count, ",".join(map(str, shown_lines)),
         " …+{} more".format(more) if more > 0 else ""))
     print("hint: {}".format(f.hint))
-    print("regex: {}".format(regex_src))
+    print("regex: {}".format(sanitize_text(regex_src)))
     all_lines = text.split("\n")
     shown = 0
     for n in shown_lines:
@@ -863,6 +890,9 @@ def _explain_finding(text: str, findings: List[Any], index: int) -> int:
     if rule:
         print("severity: {} | this rule is reported by `ctxtrim rules` too".format(
             rule["severity"]))
+    if f.rule in ruleset.sources:
+        print("source: custom rule from {}".format(
+            sanitize_text(ruleset.sources[f.rule])))
     return 0
 
 
@@ -888,18 +918,27 @@ def _sarif_uri(path: Optional[str]) -> str:
 
 
 def _sarif_report(args: argparse.Namespace, text: str,
-                  findings: List[Any], suppressed: int) -> Dict[str, Any]:
+                  findings: List[Any], suppressed: int,
+                  ruleset: Ruleset) -> Dict[str, Any]:
     """SARIF 2.1.0 view of an audit run. $schema is a plain string (no
     network fetch); rule ids are prefixed ctxtrim/; message text is
     sanitized; artifact URIs are forward-slash + percent-encoded and every
-    hit line gets its own location. Exit-code semantics are unchanged."""
-    rules_rows = rules_table()
-    rules_json = [{
-        "id": "ctxtrim/" + r["id"],
-        "shortDescription": {"text": r["hint"]},
-        "defaultConfiguration": {"level": SEVERITY_TO_SARIF[r["severity"]]},
-        "properties": {"severity": r["severity"]},
-    } for r in rules_rows]
+    hit line gets its own location. Custom rules appear like built-ins
+    (properties.source = "custom"). Exit-code semantics are unchanged."""
+    rules_rows = rules_table(ruleset.rules)
+
+    def rule_json(r: Dict[str, Any]) -> Dict[str, Any]:
+        props: Dict[str, Any] = {"severity": r["severity"]}
+        if r["id"] in ruleset.sources:
+            props["source"] = "custom"
+        return {
+            "id": "ctxtrim/" + r["id"],
+            "shortDescription": {"text": r["hint"]},
+            "defaultConfiguration": {"level": SEVERITY_TO_SARIF[r["severity"]]},
+            "properties": props,
+        }
+
+    rules_json = [rule_json(r) for r in rules_rows]
     uri = _sarif_uri(getattr(args, "path", None))
     results = []
     for f in findings:
@@ -907,7 +946,7 @@ def _sarif_report(args: argparse.Namespace, text: str,
         locations = [{"physicalLocation": {
             "artifactLocation": {"uri": uri},
             "region": {"startLine": line},
-        }} for line in (all_hit_lines(text, f.rule) or [1])]
+        }} for line in (all_hit_lines(text, f.rule, ruleset.rules) or [1])]
         results.append({
             "ruleId": "ctxtrim/" + f.rule,
             "ruleIndex": idx,
@@ -917,6 +956,11 @@ def _sarif_report(args: argparse.Namespace, text: str,
                     f.rule, f.count, ",".join(map(str, f.lines))))},
             "locations": locations,
         })
+    run_props: Dict[str, Any] = {"suppressed": suppressed}
+    if ruleset.custom_ids:
+        run_props["custom_rules"] = ruleset.custom_ids
+    if ruleset.warnings:
+        run_props["rules_warnings"] = list(ruleset.warnings)
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -928,7 +972,7 @@ def _sarif_report(args: argparse.Namespace, text: str,
                 "rules": rules_json,
             }},
             "results": results,
-            "properties": {"suppressed": suppressed},
+            "properties": run_props,
         }],
     }
 
@@ -950,16 +994,18 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     text = _read_input(args)
     if text is None:
         return 3
-    findings, suppressed = audit_detailed(text, min_severity=args.min_severity)
+    ruleset = _load_audit_rules(args)
+    findings, suppressed = audit_detailed(text, min_severity=args.min_severity,
+                                          rules=ruleset.rules)
     score = risk_score(findings)
     label = risk_label(score)
     if args.explain is not None:
-        code = _explain_finding(text, findings, args.explain)
+        code = _explain_finding(text, findings, args.explain, ruleset)
         if code:
             return code
     elif args.sarif:
-        _print_line(_dump_json(_sarif_report(args, text, findings, suppressed),
-                         args.compact))
+        _print_line(_dump_json(_sarif_report(args, text, findings, suppressed,
+                                             ruleset), args.compact))
     elif args.json:
         report: Dict[str, Any] = {
             "path": args.path or "<stdin>",
@@ -968,6 +1014,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             "findings": [f.as_dict() for f in findings],
             "suppressed_hits": suppressed,
         }
+        if ruleset.custom_ids:
+            report["custom_rules"] = ruleset.custom_ids
+        if ruleset.warnings:
+            report["rules_warnings"] = list(ruleset.warnings)
         encoding = _encoding_arg(args)
         if encoding:
             report["encoding"] = encoding
@@ -980,6 +1030,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             print("  [{}] {} x{} lines={} — {}".format(
                 f.severity.upper(), f.rule, f.count,
                 ",".join(map(str, f.lines))[:60], f.hint))
+        if ruleset.custom_ids:
+            print("custom rule(s) active: {}".format(", ".join(ruleset.custom_ids)))
         if suppressed and args.show_suppressed:
             print("suppressed by ctxtrim:ignore: {} hit(s)".format(suppressed))
         elif suppressed:
@@ -1115,18 +1167,28 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     if args.compact and not args.json:
         print("error: --compact needs --json", file=sys.stderr)
         return 2
-    table = rules_table()
+    ruleset = _load_audit_rules(args)
+    table = rules_table(ruleset.rules)
     if args.json:
-        _print_line(_dump_json({"ctxtrim_version": __version__, "rules": table},
-                         args.compact))
+        report: Dict[str, Any] = {"ctxtrim_version": __version__, "rules": table}
+        if ruleset.custom_ids:
+            report["custom_rules"] = ruleset.custom_ids
+        if ruleset.warnings:
+            report["rules_warnings"] = list(ruleset.warnings)
+        _print_line(_dump_json(report, args.compact))
         return 0
     print("{:<24}{:<10}{}".format("rule", "severity", "hint"))
     print("-" * 78)
     for r in table:
-        print("{:<24}{:<10}{}".format(r["id"], r["severity"], r["hint"]))
+        mark = " *" if r["id"] in ruleset.sources else ""   # custom rule
+        print("{:<24}{:<10}{}".format(r["id"] + mark, r["severity"], r["hint"]))
     print("-" * 78)
-    print("{} rule(s); heuristics only — not a guarantee. "
-          "Suppress per line with ctxtrim:ignore".format(len(table)))
+    print("{} rule(s){}; heuristics only — not a guarantee. "
+          "Suppress per line with ctxtrim:ignore".format(
+              len(table), " ({} custom)".format(len(ruleset.custom_ids))
+              if ruleset.custom_ids else ""))
+    for rule_id in ruleset.custom_ids:
+        print("  * {} <- {}".format(rule_id, sanitize_text(ruleset.sources[rule_id])))
     return 0
 
 
@@ -1426,6 +1488,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="directory mode: skip files larger than this (default 20)")
     sp.add_argument("--journal", default=None,
                     help="append a tamper-evident record to this JSONL journal")
+    sp.add_argument("--rules", action="append", default=None, metavar="FILE",
+                    help="with --audit / --max-risk: " + _RULES_HELP)
     sp.set_defaults(func=_cmd_shrink)
 
     ap = sub.add_parser("audit", help="heuristic prompt-injection / safety scan")
@@ -1449,6 +1513,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --json: one-line output (json.loads-equal)")
     ap.add_argument("--encoding", default=None, metavar="CODEC",
                     help="explicit opt-in input transcode, e.g. gbk")
+    ap.add_argument("--rules", action="append", default=None, metavar="FILE",
+                    help=_RULES_HELP)
     ap.set_defaults(func=_cmd_audit)
 
     wp = sub.add_parser("why", help="explain strategy by strategy why the "
@@ -1507,7 +1573,9 @@ def build_parser() -> argparse.ArgumentParser:
     tup = sub.add_parser("rules", help="list all audit rules (id, severity, hint)")
     tup.add_argument("--json", action="store_true")
     tup.add_argument("--compact", action="store_true",
-                    help="with --json: one-line output (json.loads-equal)")
+                     help="with --json: one-line output (json.loads-equal)")
+    tup.add_argument("--rules", action="append", default=None, metavar="FILE",
+                     help=_RULES_HELP)
     tup.set_defaults(func=_cmd_rules)
 
     gp = sub.add_parser("split", help="share one budget across several files")
