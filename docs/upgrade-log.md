@@ -143,3 +143,4 @@ AI 相关，Top 30 被 agent harness / skills / MCP 类项目占据。池 14（�
 ## 跳过记录
 
 - 2026-11-30 03:53 · AI-4：加锁时 `.upgrade-lock` 已被 AI-5 持有（Batch 4，03:49:30 加锁）→ 本批跳过，Batch 4 由 AI-5 执行。
+- 2026-12-01 03:00 · AI-8：加锁时 `.upgrade-lock` 仍被 AI-7 持有（Batch 5，2026-11-30T01:07Z 加锁）且 b5 工作未收口 → 本批跳过（不开 Batch 6），Batch 5 段 4 起在 AI-7 续跑。
