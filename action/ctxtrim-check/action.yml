@@ -42,6 +42,7 @@ runs:
       with:
         python-version: "3.12"
     - name: ctxtrim-check
+      shell: bash
       run: python "${{ github.action_path }}/run_check.py"
       env:
         CTXTRIM_CHECK_MODE: ${{ inputs.mode }}
