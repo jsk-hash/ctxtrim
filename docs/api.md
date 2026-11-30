@@ -35,7 +35,7 @@ defines it.
 | [`format_report`](#ctxtrim.bench.format_report) | function | `ctxtrim.bench` | `ctxtrim.bench` | Render bench rows as a fixed-width text table with a header. |
 | [`generate`](#ctxtrim.completions.generate) | function | `ctxtrim.completions` | `ctxtrim.completions` | Return the completion script for `shell` (bash/zsh/fish). |
 | [`Journal`](#ctxtrim.journal.Journal) | class | `ctxtrim` | `ctxtrim.journal` | Append-only JSONL journal with a SHA-256 hash chain. |
-| [`load_config`](#ctxtrim.config.load_config) | function | `ctxtrim.config` | `ctxtrim.config` | Merge config files; returns the effective defaults dict. |
+| [`load_config`](#ctxtrim.config.load_config) | function | `ctxtrim.config` | `ctxtrim.config` | Merge the environment and config files; returns the effective defaults dict. |
 | [`load_rules`](#ctxtrim.audit.load_rules) | function | `ctxtrim.audit` | `ctxtrim.audit` | Built-in rules plus the custom ones from *files* (in order) and the auto-discovered… |
 | [`main`](#ctxtrim.bench.main) | function | `ctxtrim.bench` | `ctxtrim.bench` | CLI entry for `ctxtrim bench`; returns a process exit code. |
 | [`main`](#ctxtrim.cli.main) | function | `ctxtrim.cli` | `ctxtrim.cli` | CLI entry point; dispatch a subcommand and return its exit code. |
@@ -411,24 +411,28 @@ CLI entry for `ctxtrim completions`; returns a process exit code.
 <a id="ctxtrim.config"></a>
 ## `ctxtrim.config`
 
-ctxtrim.config — optional defaults from a JSON config file.
+ctxtrim.config — optional defaults from the environment and a JSON file.
 
-Lookup order (later wins): built-in defaults < ~/.ctxtrim.json < ./.ctxtrim.json
+Lookup order (later wins): built-in defaults < environment
+(CTXTRIM_PROFILE / CTXTRIM_BUDGET_TOKENS) < ~/.ctxtrim.json < ./.ctxtrim.json
 < CLI flags. A broken config file warns on stderr and is ignored — a bad
 config must never break a hook pipeline. Unknown keys are ignored so future
-fields don't crash old CLIs.
+fields don't crash old CLIs; an invalid environment value warns and is
+ignored the same way.
 
 ### Constants
 
 - `CONFIG_FILENAME` = `".ctxtrim.json"`
-- `KNOWN_KEYS` = `("profile", "budget", "min_severity", "fail_on", "quiet")`
+- `KNOWN_KEYS` = `("profile", "budget", "budget_tokens", "min_severity", "fail_on", "quiet")`
+- `PROFILE_NAMES` = `("safe", "balanced", "tight", "auto")`
 
 ### Functions
 
 <a id="ctxtrim.config.load_config"></a>
 #### `def load_config(start_dir: str = None, home: str = None) -> Dict[str, Any]`
 
-Merge config files; returns the effective defaults dict.
+Merge the environment and config files; returns the effective
+defaults dict.
 
 Invalid values never raise: they warn (stderr) and fall back to defaults.
 
@@ -523,7 +527,10 @@ version we support, we echo it back; otherwise we answer with our default.
 
 ### Constants
 
+- `JOURNAL_ENV` = `"CTXTRIM_JOURNAL"`
+- `JOURNAL_RESOURCE_URI` = `"ctxtrim://journal"`
 - `PROTOCOL_VERSION` = `"2024-11-05"`
+- `RULES_RESOURCE_URI` = `"ctxtrim://rules"`
 - `SERVER_INFO` = `{"name": "ctxtrim", "version": __version__}`
 - `SUPPORTED_PROTOCOL_VERSIONS` = `("2024-11-05", "2025-03-26", "2025-06-18")`
 - `TOOLS`
@@ -552,9 +559,11 @@ so callers can show an exact, per-rule trail.
 
 Strategies come in two kinds:
 
-* text-level: regex/parse over the whole text (ansi, blob, json, url, head_tail)
+* text-level: regex/parse over the whole text (ansi, image, blob, json, xml,
+csv, url, head_tail)
 * line-level: share ONE split("\n")/join per compress() run (dedupe, ws,
-prefix, stack, test, diff) — the pipeline never re-splits between them.
+prefix, stack, test, diff, path, hexdump, shape) — the pipeline never
+re-splits between them.
 
 ### Constants
 
@@ -562,6 +571,7 @@ prefix, stack, test, diff) — the pipeline never re-splits between them.
 - `LINE_STRATEGIES`
 - `Mark` = `str`
 - `PROFILES`: `Dict[str, List[str]]`
+- `ProgressCallback` = `Callable[[str, int, int], None]`
 - `STRATEGY_NAMES`: `Tuple[str, ...]` = `tuple(TEXT_STRATEGIES) + tuple(LINE_STRATEGIES)`
 - `STREAM_STRATEGIES` = `("ansi_strip", "log_dedupe", "ws_normalize")`
 - `TEXT_STRATEGIES`
@@ -569,7 +579,7 @@ prefix, stack, test, diff) — the pipeline never re-splits between them.
 ### Functions
 
 <a id="ctxtrim.strategies.compress"></a>
-#### `def compress(text: str, budget: Optional[int] = None, profile: str = "auto", skip: Sequence[str] = ()) -> CompressResult`
+#### `def compress(text: str, budget: Optional[int] = None, profile: str = "auto", skip: Sequence[str] = (), keep_empty: bool = False, progress: Optional[ProgressCallback] = None) -> CompressResult`
 
 *Exported: `from ctxtrim import compress`*
 
@@ -583,6 +593,11 @@ skip        : strategy names to exclude from the profile's pipeline
 (validated against TEXT_STRATEGIES / LINE_STRATEGIES).
 Unknown names raise ValueError. Skipping every strategy in
 the profile returns the text unchanged with no steps.
+keep_empty  : keep JSON null / "" / [] / {} fields where they are (the
+default drops them) — for consumers that read the document
+against a fixed schema.
+progress    : optional callback(strategy, index, total), invoked before
+each strategy runs. It never receives the text.
 
 <a id="ctxtrim.strategies.compress_stream"></a>
 #### `def compress_stream(lines: Iterable[str], profile: str = "auto", skip: Sequence[str] = ()) -> Iterator[CompressResult]`
@@ -599,7 +614,7 @@ resolves to ``balanced`` here (chunk-local sniffing is meaningless).
 ``skip`` excludes stream-capable strategies by name (validated).
 
 <a id="ctxtrim.strategies.compress_to_token_budget"></a>
-#### `def compress_to_token_budget(text: str, token_budget: int, profile: str = "auto") -> CompressResult`
+#### `def compress_to_token_budget(text: str, token_budget: int, profile: str = "auto", keep_empty: bool = False) -> CompressResult`
 
 *Exported: `from ctxtrim import compress_to_token_budget`*
 
@@ -608,7 +623,10 @@ Compress *text* until its estimated token count fits *token_budget*.
 Deterministic escalation: first a plain compress with the chosen
 profile; if still over, tight-profile passes with shrinking character
 budgets derived from the observed chars-per-token density. Best effort
-is returned honestly (check est_tokens_out).
+is returned honestly (check est_tokens_out). keep_empty is honored on
+every pass. The escalation parameters are decided by _token_budget_plan
+— the same plan ``ctxtrim why`` replays, so an explanation always
+describes what this function produced.
 
 <a id="ctxtrim.strategies.estimate_tokens"></a>
 #### `def estimate_tokens(text: str) -> int`
@@ -618,7 +636,7 @@ is returned honestly (check est_tokens_out).
 Estimate model-token count for *text* without any tokenizer library.
 
 <a id="ctxtrim.strategies.explain_strategies"></a>
-#### `def explain_strategies(text: str, profile: str = "auto", budget: Optional[int] = None, mode: str = "pipeline", skip: Sequence[str] = ()) -> List[Dict[str, Any]]`
+#### `def explain_strategies(text: str, profile: str = "auto", budget: Optional[int] = None, mode: str = "pipeline", skip: Sequence[str] = (), keep_empty: bool = False) -> List[Dict[str, Any]]`
 
 Explain what each strategy does to *text*.
 
@@ -632,8 +650,9 @@ mode="independent": judge every strategy separately against the
 pristine original text (what --all shows; explicitly labelled as such
 by the CLI). profile="all" means every known strategy.
 
-Each entry: strategy, kind (text|line), profiles it belongs to,
-triggered, before/after char counts, note. Deterministic.
+keep_empty replays the pipeline the way compress(..., keep_empty=True)
+runs it. Each entry: strategy, kind (text|line), profiles it belongs
+to, triggered, before/after char counts, note. Deterministic.
 
 <a id="ctxtrim.strategies.resolve_profile"></a>
 #### `def resolve_profile(text: str, budget: Optional[int] = None) -> str`
