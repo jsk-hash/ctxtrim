@@ -19,7 +19,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
 from ctxtrim.cli import main as cli_main  # noqa: E402
-from ctxtrim.strategies import (compress, compress_stream,  # noqa: E402
+from ctxtrim.strategies import (PROFILES, compress, compress_stream,  # noqa: E402
                                 explain_strategies, resolve_profile)
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -204,10 +204,12 @@ class TestDiff(unittest.TestCase):
 
 class TestSkip(unittest.TestCase):
     def test_full_skip_returns_input_verbatim_no_steps(self):
+        # the invariant under test is "skipping the profile's entire default
+        # pipeline returns the input verbatim" — derive the list from
+        # PROFILES so the test tracks the pipeline instead of a frozen copy
         text = LOG + "\nplain"
         res = compress(text, profile="balanced",
-                       skip=("ansi_strip", "blob_placeholder", "json_compact",
-                             "log_dedupe", "ws_normalize"))
+                       skip=tuple(PROFILES["balanced"]))
         self.assertEqual(res.text, text)
         self.assertEqual(res.steps, [])
 

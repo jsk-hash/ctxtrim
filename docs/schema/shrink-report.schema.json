@@ -14,10 +14,11 @@
       "properties": {
         "strategy": {
           "type": "string",
-          "enum": ["ansi_strip", "blob_placeholder", "json_compact", "url_trim",
-                   "json_budget", "head_tail", "log_dedupe", "ws_normalize",
-                   "prefix_trim", "stack_collapse", "test_collapse",
-                   "diff_collapse"]
+          "enum": ["ansi_strip", "image_meta", "blob_placeholder", "json_compact",
+                   "xml_compact", "csv_trim", "url_trim", "log_dedupe",
+                   "ws_normalize", "prefix_trim", "stack_collapse",
+                   "test_collapse", "diff_collapse", "path_fold",
+                   "hexdump_fold", "shape_dedupe", "json_budget", "head_tail"]
         },
         "before": { "type": "integer", "minimum": 0 },
         "after": { "type": "integer", "minimum": 0 },
@@ -46,11 +47,12 @@
         "skipped": {
           "type": "array",
           "items": { "type": "string",
-                     "enum": ["ansi_strip", "blob_placeholder", "json_compact",
-                              "url_trim", "json_budget", "head_tail",
-                              "log_dedupe", "ws_normalize", "prefix_trim",
-                              "stack_collapse", "test_collapse",
-                              "diff_collapse"] }
+                     "enum": ["ansi_strip", "image_meta", "blob_placeholder",
+                              "json_compact", "xml_compact", "csv_trim",
+                              "url_trim", "log_dedupe", "ws_normalize",
+                              "prefix_trim", "stack_collapse", "test_collapse",
+                              "diff_collapse", "path_fold", "hexdump_fold",
+                              "shape_dedupe", "json_budget", "head_tail"] }
         }
       }
     },

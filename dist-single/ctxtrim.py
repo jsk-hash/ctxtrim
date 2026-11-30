@@ -482,8 +482,6 @@ def _parse_maybe(v: str) -> Optional[Any]:
         return json.loads(s)
     except ValueError:
         return None
-    except RecursionError:
-        return None  # absurdly deep nesting: treat as not JSON
 
 
 def _compact_ndjson(text: str, keep_empty: bool = False) -> Optional[Tuple[str, int, int]]:
@@ -741,20 +739,11 @@ def _collect_xml(text: str) -> Optional[_Markup]:
         end = _xml_tag_end(data, i)
         if end < 0:
             raise _MarkupAbort()
-        _open_node(name, i, end, data[end - 2:end] == b"/>", attrs,
+        _open_node(name, i, end, data[end - 2:end] == b"/", attrs,
                    stack, roots, elements)
 
     def end(name: str) -> None:
-        node = stack[-1] if stack else None
-        if node is None or node.name != name:
-            # expat reports an end for self-closed elements too, with its
-            # byte index after the tag; the start handler closed it already
-            # (empty=True) — ignore when that is the element just registered
-            recent = elements[-1] if elements else None
-            if recent is not None and recent.empty and recent.name == name:
-                return
-            raise _MarkupAbort()       # a close without its open: tag soup
-        stack.pop()
+        node = stack.pop()
         i = parser.CurrentByteIndex
         raw = name.encode("utf-8")
         after = i + 2 + len(raw)
@@ -841,13 +830,6 @@ class _HtmlCollector(HTMLParser):
         close = _HTML_COMMENT_CLOSE.search(self.text, start + 4)
         if not self.text.startswith("<!--", start) or close is None:
             raise _MarkupAbort()     # a bogus comment (<!foo>, <?foo?>): not ours to cut
-        strict = self.text.find("-->", start + 4)
-        if strict < 0 or strict + 3 != close.end():
-            # html.parser also ends a comment at "-- >", but HTML5 and every
-            # browser end it at the first "-->" only. Where the two differ,
-            # text the browser hides inside the comment would survive the
-            # cut as visible content — leave the document alone.
-            raise _MarkupAbort()
         (self.stack[-1].comments if self.stack else self.comments).append(
             (start, close.end()))
 
@@ -924,28 +906,24 @@ def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
             continue             # mixed content or preserve: nothing is touched
         # In (X)HTML the whitespace between two inline elements is rendered
         # (a space); everywhere else in element-only content it is not. So a
-        # gap is dropped unless the elements on BOTH of its sides are inline
-        # — comments do not count, they are on their way out. The same rule
-        # guards the edges of the content: the gaps before the first and
-        # after the last child stay when that child is inline, because a
-        # renderer can show them too.
-        element_spans = [(s, e, inline) for s, e, inline in spans
-                         if inline is not None]
-        first_inline = bool(element_spans[0][2]) if element_spans else False
-        last_inline = bool(element_spans[-1][2]) if element_spans else False
+        # gap is dropped unless inline elements sit on both of its sides —
+        # comments do not count, they are on their way out.
+        upcoming = [False] * len(spans)      # inline? of the next element
+        flag = False
+        for idx in range(len(spans) - 1, -1, -1):
+            upcoming[idx] = flag
+            if spans[idx][2] is not None:
+                flag = spans[idx][2]
         pos = node.open_end
         prev_inline = False
         for idx, (s, e, is_inline) in enumerate(spans):
-            if s > pos:
-                gap_keep = (prev_inline and is_inline is True) \
-                    or (idx == 0 and first_inline)   # the gap before the first child
-                if not gap_keep:
-                    edits.append((pos, s, None))
-                    gaps += 1
+            if s > pos and not (prev_inline and upcoming[idx]):
+                edits.append((pos, s, None))
+                gaps += 1
             pos = e
             if is_inline is not None:
-                prev_inline = bool(is_inline)
-        if node.close_start > pos and not last_inline:
+                prev_inline = is_inline
+        if node.close_start > pos:
             edits.append((pos, node.close_start, None))
             gaps += 1
         i = 0
@@ -1091,21 +1069,18 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     for delim in _CSV_DELIMS:
         if any(delim not in row for row in rows):
             continue
-        # quote-aware: a comma inside quotes is not a separator (a raw
-        # comma count would give the rows of a quoted table unequal counts)
-        splits = [_csv_split(row, delim) for row in rows]
-        if None in splits:
-            continue               # a quoted field spans lines: not this delimiter
-        counts = {len(s) for s in splits}
-        if len(counts) == 1 and counts != {1}:
+        if len({row.count(delim) for row in rows}) == 1:
             break
     else:
         return text, ""
-    fields = splits                # the quote-aware split is already done
+    fields: List[List[_CsvField]] = []
+    for row in rows:
+        split = _csv_split(row, delim)
+        if split is None or max(len(f) for f, _ in split) > _CSV_MAX_FIELD:
+            return text, ""
+        fields.append(split)
     ncols = len(fields[0])
     if ncols < 2 or any(len(f) != ncols for f in fields):
-        return text, ""
-    if any(max(len(f) for f, _ in split) > _CSV_MAX_FIELD for split in fields):
         return text, ""
     try:
         values = list(csv.reader(rows, delimiter=delim))
@@ -1113,18 +1088,7 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
         return text, ""
     if len(values) != len(rows) or any(len(v) != ncols for v in values):
         return text, ""
-    # a column is droppable when every cell below the first row is empty:
-    # fully empty columns, and header-only leftovers of pretty-printed
-    # tables. What was dropped is said in the note, so nothing is silent.
-    dropped_labels: List[str] = []
-    empty = []
-    for c in range(ncols):
-        if all(not values[r][c].strip() for r in range(1, len(values))):
-            empty.append(True)
-            if values[0][c].strip():
-                dropped_labels.append(values[0][c].strip()[:24])
-        else:
-            empty.append(False)
+    empty = [all(not v[c].strip() for v in values) for c in range(ncols)]
     if all(empty):
         return text, ""
     trim = [_csv_column_padded([f[c] for f in fields]) for c in range(ncols)]
@@ -1152,12 +1116,7 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
         return text, ""
     done = []
     if len(keep) < ncols:
-        done.append("{} column(s) dropped".format(ncols - len(keep)))
-        if dropped_labels:
-            shown = ", ".join(dropped_labels[:3])
-            if len(dropped_labels) > 3:
-                shown += ", …"
-            done.append("({})".format(shown))
+        done.append("{} all-empty column(s) dropped".format(ncols - len(keep)))
     if any(trim):
         done.append("padding trimmed in {} column(s)".format(sum(trim)))
     return out, "{} table trimmed ({})".format(
@@ -1167,10 +1126,9 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
 def _csv_column_padded(cells: List[_CsvField]) -> bool:
     """Do the unquoted, non-empty cells of one column line up — equal total
     width, or flush-left with ragged ends — with contents of different
-    lengths? That is alignment padding (right-aligned tables pad to equal
-    width, so the equal-width rule catches them too). A uniform leading
-    space of uneven widths is the "one space after the comma" style — prose
-    has it — so it is kept as well."""
+    lengths? That is alignment padding. Uniform spacing (one space after
+    every comma) and cells that merely happen to be as long as each other
+    are not, and are kept."""
     live = [raw for raw, quoted in cells
             if not quoted and raw.strip(_CSV_PAD)]
     if len(live) < 2:
@@ -1500,20 +1458,11 @@ _PATH_FOLD_MIN_LINES = 4
 # Written to backtrack linearly: what precedes the separator cannot contain
 # one, so there is a single way to reach it (a pattern like "a/a/a/…" must
 # not cost quadratic time).
-# The punctuation a file path never carries, as a literal — the classes
-# below are built with re.escape so they always close cleanly, and they also
-# exclude the separators themselves, so each segment ends at exactly one
-# separator (which is what makes the pattern backtrack linearly).
-_PATH_BAD_PUNCT = '][(){}<>"\'`|,;=:'
-_PATH_CHARS = "[^" + re.escape(_PATH_BAD_PUNCT) + r"\s/\\]"
-_PATH_REST = "[^" + re.escape(_PATH_BAD_PUNCT) + r"\s/]"
+_PATH_CHARS = "[^\\s\"'<>|`\\[\\](){},;=/\\]"   # before the first separator
+_PATH_REST = "[^\\s\"'<>|`\\[\\](){},;=]"
 _PATH_LINE_RE = re.compile(
     r"^(?P<lead>[ \t]*(?:-{1,2}>[ \t]*)?)"                  # indentation, "--> "
-    # a path is separator-separated segments (a leading separator = a
-    # segment with nothing before it); what precedes a separator cannot
-    # contain one, so each segment has one way to match and the whole
-    # thing backtracks linearly
-    r"(?P<path>(?:" + _PATH_CHARS + r"*[\\/])+" + _PATH_CHARS + r"*"
+    r"(?P<path>" + _PATH_CHARS + "*[/\\]" + _PATH_REST + "*"
     r"|[A-Za-z]:\\(?:" + _PATH_REST + "| (?! ))*?)"
     r"(?::(?P<line>\d{1,7})(?::(?P<col>\d{1,6}))?"          # :line[:col]
     r"|\((?P<line2>\d{1,7})(?:,(?P<col2>\d{1,6}))?\))"      # (line,col)
@@ -1681,10 +1630,8 @@ _SHAPE_QUOTED_RE = re.compile(r"'(?:[^']|'')*'")              # SQL string liter
 def _is_sql(shape: str) -> bool:
     """Does the line read as an SQL statement? "select … from" is two word
     lookups on purpose: a pattern spanning from one to the other would
-    backtrack once per "select" on a line full of them. Case-insensitive:
-    log lines shout their SQL."""
-    low = shape.lower()
-    return ("select" in low and "from" in low) \
+    backtrack once per "select" on a line full of them."""
+    return ("select" in shape and "from" in shape) \
         or _SHAPE_SQL_RE.search(shape) is not None
 _SHAPE_GATE_RE = re.compile(
     r"(?i)^\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]|\d{2}:\d{2}:\d{2}"  # a timestamp first
@@ -1753,19 +1700,6 @@ def _fold_shape_runs(lines: List[str], shapes: List[_Shape]
     return out, out_shapes, saved, folded, runs
 
 
-def _block_period_is_minimal(shapes: List[_Shape], i: int, p: int) -> bool:
-    """True when *p* is the smallest period of the p shapes starting at i.
-    A constant sequence (period 1) also repeats at any larger p, and a
-    pattern that repeats inside itself (AABB… at p = 4) at p = 2 — such a
-    candidate is really a run (left to the run folder and its gate) or a
-    finer block, never folded at this p."""
-    unit = shapes[i:i + p]
-    for q in range(1, p):
-        if p % q == 0 and unit[:q] * (p // q) == unit:
-            return False
-    return True
-
-
 def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
                        ) -> Tuple[List[str], int, int, int]:
     """A block of p >= 2 lines followed by the same shapes again -> first
@@ -1797,8 +1731,7 @@ def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
                     budget -= p
                     reps += 1
             budget -= 1
-            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN \
-                    and _block_period_is_minimal(shapes, i, p):
+            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN:
                 hit = (p, reps)
                 break
             j = nxt[j]
@@ -1810,18 +1743,15 @@ def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
         end = i + p * reps
         marker = _marker("similar", "x{} (lines {}-{}: {}-line block, only "
                          "literals differ)".format(reps, i + 1, end, p))
+        block = sum(len(ln) + 1 for ln in lines[i:i + p])
         removed = sum(len(ln) + 1 for ln in lines[i + p:end])
         gain = removed - len(marker) - 1
+        out.extend(lines[i:i + p])
         if _SHAPE_GAIN * gain >= removed:
-            out.extend(lines[i:i + p])
             out.append(marker)
             saved += gain
             folded += end - i - p
             folds += 1
-        else:
-            # the marker would cost too much: keep the whole run — dropping
-            # the later copies without it would be silent data loss
-            out.extend(lines[i:end])
         i = end
     return out, saved, folded, folds
 
@@ -2008,8 +1938,6 @@ def _sniff_jsonish(text: str) -> bool:
             return True
         except ValueError:
             pass
-        except RecursionError:
-            pass  # absurdly deep nesting: not JSON we can shrink
     nonblank = [ln for ln in text.split("\n") if ln.strip()]
     if len(nonblank) < 3:
         return False
@@ -2170,46 +2098,29 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
     return result, entries
 
 
-def _token_budget_plan(text: str, token_budget: int, profile: str = "auto",
-                       keep_empty: bool = False
-                       ) -> Tuple[str, Optional[int], CompressResult]:
-    """The pass whose result compress_to_token_budget returns: the plain
-    pass with *profile* when it already fits the token estimate, else the
-    tight-profile pass at the scale that fit (or the last one tried).
-    ``why`` replays the same plan, so its per-strategy numbers match
-    ``shrink``'s whenever a token budget is configured. Returns (profile,
-    character budget or None, result); the caller validates token_budget.
-    """
-    res = compress(text, profile=profile, keep_empty=keep_empty)
-    if res.est_tokens_out <= token_budget:
-        return profile, None, res
-    density = len(text) / max(res.est_tokens_in, 1)  # chars per token
-    attempt = res
-    for scale in (1.0, 0.7, 0.45):
-        char_budget = max(64, int(token_budget * density * scale))
-        attempt = compress(text, budget=char_budget, profile="tight",
-                           keep_empty=keep_empty)
-        if attempt.est_tokens_out <= token_budget:
-            return "tight", char_budget, attempt
-    return "tight", char_budget, attempt
-
-
 def compress_to_token_budget(text: str, token_budget: int,
-                             profile: str = "auto",
-                             keep_empty: bool = False) -> CompressResult:
+                             profile: str = "auto") -> CompressResult:
     """Compress *text* until its estimated token count fits *token_budget*.
 
     Deterministic escalation: first a plain compress with the chosen
     profile; if still over, tight-profile passes with shrinking character
     budgets derived from the observed chars-per-token density. Best effort
-    is returned honestly (check est_tokens_out). keep_empty is honored on
-    every pass. The escalation parameters are decided by _token_budget_plan
-    — the same plan ``ctxtrim why`` replays, so an explanation always
-    describes what this function produced.
+    is returned honestly (check est_tokens_out).
     """
     if token_budget <= 0:
         raise ValueError("token_budget must be a positive int")
-    return _token_budget_plan(text, token_budget, profile, keep_empty)[2]
+    res = compress(text, profile=profile)
+    if res.est_tokens_out <= token_budget:
+        return res
+    density = len(text) / max(res.est_tokens_in, 1)  # chars per token
+    best = res
+    for scale in (1.0, 0.7, 0.45):
+        char_budget = max(64, int(token_budget * density * scale))
+        attempt = compress(text, budget=char_budget, profile="tight")
+        best = attempt
+        if attempt.est_tokens_out <= token_budget:
+            break
+    return best
 
 
 def compress_stream(lines: Iterable[str],
@@ -2366,14 +2277,11 @@ class Finding:
 # character mix is too random to be an identifier.
 #
 # Measured on tests/corpus/secrets (synthetic samples, fixed seed): 0 false
-# positives on 262 benign lines, 5 misses on 120 secret samples — the misses
-# are a digit-less 40-char value, tokens of at most 32 random characters
-# (glpat-, sk_live_, Twilio), or a secret inside a URL path. The composite
-# key names and the sk-ant-/sk-proj-/sk_live_ prefixes are caught by
-# credential-literal since Batch 5's round three (tools/secret_eval.py
-# prints the numbers the corpus test pins). Shapes the rule does not even
-# try to judge (hex, UUIDs, base32, anything under 23 characters, runs of
-# 200+ characters) are listed in secrets_below_threshold.txt.
+# positives on 262 benign lines, 8 misses on 120 secret samples — every miss
+# is a token of at most 32 random characters, a digit-less one, or a secret
+# inside a URL path. Shapes the rule does not even try to judge (hex, UUIDs,
+# base32, anything under 23 characters, runs of 200+ characters) are listed
+# in secrets_below_threshold.txt.
 #
 # * The verdict uses exact integer arithmetic, so it is the same on every
 #   platform (no float rounding at the threshold). With c_i the count of each
@@ -2539,24 +2447,8 @@ _RULES: List[Rule] = [
      "Destructive system command present."),
     ("credential-literal", "high",
      re.compile(r"(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[:=]\s*"
-                r"[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
-                # composite names that end in a secret word, whatever the
-                # prefix: CLIENT_SECRET, DB_PASSWORD, STRIPE_SECRET_KEY
-                r"\b[a-z0-9]+(?:[_-][a-z0-9]+)*[_-]"
-                r"(?:secret|passwd|password|credential)s?\b\s*[:=]\s*"
-                r"[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
-                # *_KEY / *_TOKEN names carry a secret-ish word inside them:
-                # AWS_SECRET_ACCESS_KEY, OPENAI_API_KEY, SESSION_TOKEN.
-                # next_token / page_token have none and stay unflagged
-                r"\b(?=[a-z0-9_]*(?:secret|passwd|password|credential|"
-                r"api[_-]?key|access|auth|session|refresh|private|signing|login)"
-                r"[a-z0-9_]*[_-])[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:key|token)\b"
-                r"\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
-                # well-known token shapes, including the modern prefixes the
-                # generic sk- pattern cannot span (their bodies carry - and _)
-                r"\b(?:sk-[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{20,}|"
-                r"sk-proj-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
-                r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+                r"[\"']?[A-Za-z0-9_\-]{16,}\b|"
+                r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
                 r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})"),
      "Looks like a live credential — do not let it into an LLM context or logs."),
     ("hidden-unicode", "high",
@@ -3451,23 +3343,13 @@ def load_rules(files: Sequence[str] = (), home: Optional[str] = None) -> Ruleset
 
 # ---------------------------------------------------------------- redaction
 
-# capture-shaped credential patterns: group 1 = key name, group 2 = the
-# separator, group 3 = the value to replace. The key-name alternatives mirror
-# the credential-literal rule (plain names, composite names ending in a
-# secret word, and *_KEY / *_TOKEN names with a secret-ish word inside).
+# capture-shaped credential patterns: group 1 = value to replace
 _REDACT_RULES: List[Tuple[Pattern[str], bool]] = [
-    (re.compile(r"(?i)\b("
-                r"api[_-]?key|secret|token|passwd|password"
-                r"|[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:secret|passwd|password|credential)s?"
-                r"|(?=[a-z0-9_]*(?:secret|passwd|password|credential|api[_-]?key|access|auth|"
-                r"session|refresh|private|signing|login)[a-z0-9_]*[_-])"
-                r"[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:key|token)"
-                r")\b(\s*[:=]\s*)"
-                r"(\"[^\"]{8,}\"|'[^']{8,}'|[A-Za-z0-9_\-+/]{16,})"), True),
+    # key: value / key = value shapes (bool: strip surrounding quotes too)
+    (re.compile(r"(?i)\b(api[_-]?key|secret|token|passwd|password)\b(\s*[:=]\s*)"
+                r"(\"[^\"]{8,}\"|'[^']{8,}'|[A-Za-z0-9_\-]{16,})"), True),
     # well-known token shapes
-    (re.compile(r"\b(sk-[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{20,}|"
-                r"sk-proj-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
-                r"ghp_[A-Za-z0-9]{20,}|"
+    (re.compile(r"\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|"
                 r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
                 r"xox[baprs]-[A-Za-z0-9-]{10,})"), False),
 ]
@@ -3847,64 +3729,30 @@ def stats(path: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------
 # module: ctxtrim.config
 # ---------------------------------------------------------------------
-"""ctxtrim.config — optional defaults from the environment and a JSON file.
+"""ctxtrim.config — optional defaults from a JSON config file.
 
-Lookup order (later wins): built-in defaults < environment
-(CTXTRIM_PROFILE / CTXTRIM_BUDGET_TOKENS) < ~/.ctxtrim.json < ./.ctxtrim.json
+Lookup order (later wins): built-in defaults < ~/.ctxtrim.json < ./.ctxtrim.json
 < CLI flags. A broken config file warns on stderr and is ignored — a bad
 config must never break a hook pipeline. Unknown keys are ignored so future
-fields don't crash old CLIs; an invalid environment value warns and is
-ignored the same way.
+fields don't crash old CLIs.
 """
 
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 CONFIG_FILENAME = ".ctxtrim.json"
 
-KNOWN_KEYS = ("profile", "budget", "budget_tokens", "min_severity",
-              "fail_on", "quiet")
-
-PROFILE_NAMES = ("safe", "balanced", "tight", "auto")
+KNOWN_KEYS = ("profile", "budget", "min_severity", "fail_on", "quiet")
 
 _DEFAULTS: Dict[str, Any] = {
     "profile": None,       # None = CLI default kicks in (balanced)
     "budget": None,
-    "budget_tokens": None,
     "min_severity": None,  # audit default low
     "fail_on": None,       # audit default high
     "quiet": False,
 }
-
-
-def _load_env(warnings: List[str]) -> Dict[str, Any]:
-    """The environment's slice of the defaults: CTXTRIM_PROFILE (one of the
-    known profiles) and CTXTRIM_BUDGET_TOKENS (a positive integer). An unset
-    or empty variable means nothing; anything invalid warns and is ignored,
-    exactly like a bad config file."""
-    out: Dict[str, Any] = {}
-    raw = os.environ.get("CTXTRIM_PROFILE")
-    if raw is not None and raw.strip():
-        profile = raw.strip().lower()
-        if profile in PROFILE_NAMES:
-            out["profile"] = profile
-        else:
-            warnings.append("ignoring CTXTRIM_PROFILE={!r}: must be one of "
-                            "{}".format(raw, "/".join(PROFILE_NAMES)))
-    raw = os.environ.get("CTXTRIM_BUDGET_TOKENS")
-    if raw is not None and raw.strip():
-        try:
-            tokens = int(raw)
-            if tokens <= 0:
-                raise ValueError("must be positive")
-        except ValueError:
-            warnings.append("ignoring CTXTRIM_BUDGET_TOKENS={!r}: not a "
-                            "positive integer".format(raw))
-        else:
-            out["budget_tokens"] = tokens
-    return out
 
 
 def _load_file(path: str, warnings: List[str]) -> Dict[str, Any]:
@@ -3927,31 +3775,28 @@ def _load_file(path: str, warnings: List[str]) -> Dict[str, Any]:
 
 
 def load_config(start_dir: str = None, home: str = None) -> Dict[str, Any]:
-    """Merge the environment and config files; returns the effective
-    defaults dict.
+    """Merge config files; returns the effective defaults dict.
 
     Invalid values never raise: they warn (stderr) and fall back to defaults.
     """
     warnings: List[str] = []
     merged = dict(_DEFAULTS)
-    merged.update(_load_env(warnings))
     base = home if home is not None else os.path.expanduser("~")
     for directory in (base, start_dir if start_dir is not None else os.getcwd()):
         path = os.path.join(directory, CONFIG_FILENAME)
         merged.update(_load_file(path, warnings))
     for w in warnings:
         print("ctxtrim warning: {}".format(w), file=sys.stderr)
-    # light normalization: budgets must be positive ints if present
-    for key in ("budget", "budget_tokens"):
-        if merged.get(key) is not None:
-            try:
-                merged[key] = int(merged[key])
-                if merged[key] <= 0:
-                    raise ValueError("must be positive")
-            except (TypeError, ValueError) as exc:
-                print("ctxtrim warning: ignoring bad {} in config: {}".format(
-                    key, exc), file=sys.stderr)
-                merged[key] = None
+    # light normalization: budget must be a positive int if present
+    if merged.get("budget") is not None:
+        try:
+            merged["budget"] = int(merged["budget"])
+            if merged["budget"] <= 0:
+                raise ValueError("budget must be positive")
+        except (TypeError, ValueError) as exc:
+            print("ctxtrim warning: ignoring bad budget in config: {}".format(exc),
+                  file=sys.stderr)
+            merged["budget"] = None
     return merged
 
 # ---------------------------------------------------------------------
@@ -4277,7 +4122,6 @@ Protocol notes:
 
 import hashlib
 import json
-import os
 import sys
 from typing import Any, Dict, IO, List, Optional
 
@@ -4304,9 +4148,6 @@ TOOLS = [
                 "budget_tokens": {"type": "integer",
                                   "description": "soft budget in model tokens "
                                                  "(heuristic); overrides budget"},
-                "keep_empty": {"type": "boolean",
-                               "description": "keep JSON null/\"\"/[]/{} "
-                                              "fields (the default drops them)"},
                 "profile": {"type": "string",
                             "enum": ["safe", "balanced", "tight", "auto"],
                             "default": "auto"},
@@ -4380,13 +4221,11 @@ def _sha(data: str) -> str:
 def _tool_shrink(args: Dict[str, Any]) -> str:
     text = args["text"]
     profile = args.get("profile", "auto")
-    keep_empty = bool(args.get("keep_empty", False))
     if args.get("budget_tokens"):
         res = compress_to_token_budget(text, int(args["budget_tokens"]),
-                                       profile=profile, keep_empty=keep_empty)
+                                       profile=profile)
     else:
-        res = compress(text, budget=args.get("budget"), profile=profile,
-                       keep_empty=keep_empty)
+        res = compress(text, budget=args.get("budget"), profile=profile)
     report = {
         "original_chars": res.original_chars,
         "final_chars": res.final_chars,
@@ -4411,73 +4250,6 @@ def _active_rules() -> Ruleset:
         for warning in _RULESET.warnings:
             print("ctxtrim warning: {}".format(warning), file=sys.stderr)  # never stdout
     return _RULESET
-
-
-# ------------------------------------------------------------ MCP resources
-# Two readable resources, both summaries by design:
-#   ctxtrim://rules    — the audit rule table (id, severity, hint), the same
-#                        rows `ctxtrim rules --json` prints;
-#   ctxtrim://journal  — the verify summary (ok, records, chain head) of the
-#                        one journal named via CTXTRIM_JOURNAL at startup.
-#                        Never the record contents — a client that wants the
-#                        journal text reads the file itself and calls
-#                        ctxtrim_verify.
-RULES_RESOURCE_URI = "ctxtrim://rules"
-JOURNAL_RESOURCE_URI = "ctxtrim://journal"
-JOURNAL_ENV = "CTXTRIM_JOURNAL"
-
-_journal_state = {"loaded": False, "path": None}
-
-
-def _configured_journal() -> Optional[str]:
-    """The journal path this server was started with (CTXTRIM_JOURNAL), read
-    once; None when the variable is unset or empty."""
-    if not _journal_state["loaded"]:
-        _journal_state["loaded"] = True
-        raw = os.environ.get(JOURNAL_ENV, "").strip()
-        _journal_state["path"] = raw or None
-    return _journal_state["path"]
-
-
-def _resources() -> List[Dict[str, str]]:
-    """The resource descriptors for resources/list. The journal resource is
-    only offered when a journal was configured."""
-    out = [{
-        "uri": RULES_RESOURCE_URI,
-        "name": "audit rules",
-        "description": ("Every audit rule (id, severity, hint), custom rules "
-                        "included — the same table `ctxtrim rules --json` "
-                        "prints."),
-        "mimeType": "application/json",
-    }]
-    if _configured_journal() is not None:
-        out.append({
-            "uri": JOURNAL_RESOURCE_URI,
-            "name": "journal summary",
-            "description": ("Verification summary of the journal named via "
-                            "the {} environment variable: ok, record count, "
-                            "chain head — never the record contents."
-                            .format(JOURNAL_ENV)),
-            "mimeType": "application/json",
-        })
-    return out
-
-
-def _resource_read(uri: str) -> str:
-    """The JSON text of a known resource URI; KeyError for a resource this
-    server does not offer (unknown URI, or no journal configured)."""
-    if uri == RULES_RESOURCE_URI:
-        ruleset = _active_rules()
-        report: Dict[str, Any] = {
-            "ctxtrim_version": __version__,
-            "rules": rules_table(ruleset.rules),
-            "custom_rules": list(ruleset.custom_ids),
-        }
-        return json.dumps(report, ensure_ascii=False)
-    if uri == JOURNAL_RESOURCE_URI and _configured_journal() is not None:
-        summary = verify(_configured_journal())   # OSError: caller reports it
-        return json.dumps(summary, ensure_ascii=False)
-    raise KeyError(uri)
 
 
 def _tool_audit(args: Dict[str, Any]) -> str:
@@ -4543,7 +4315,7 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             else PROTOCOL_VERSION
         return ok({
             "protocolVersion": version,
-            "capabilities": {"tools": {}, "resources": {}},
+            "capabilities": {"tools": {}},
             "serverInfo": SERVER_INFO,
             "instructions": (
                 "ctxtrim deterministically shrinks tool text before it enters "
@@ -4561,21 +4333,6 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return ok({})
     if method == "tools/list":
         return ok({"tools": TOOLS})
-    if method == "resources/list":
-        return ok({"resources": _resources()})
-    if method == "resources/read":
-        params = msg.get("params") or {}
-        uri = params.get("uri", "")
-        try:
-            text = _resource_read(uri)
-        except KeyError:
-            return err(-32602, "unknown resource: {!r} (known: {}, {} when "
-                       "{} is set)".format(uri, RULES_RESOURCE_URI,
-                                           JOURNAL_RESOURCE_URI, JOURNAL_ENV))
-        except OSError as exc:
-            return err(-32602, "journal not readable: {}".format(exc))
-        return ok({"contents": [{"uri": uri, "mimeType": "application/json",
-                                 "text": text}]})
     if method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name", "")
@@ -4659,7 +4416,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
@@ -4912,47 +4669,12 @@ def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None
             print("ctxtrim: wrote -> {}".format(out_path), file=sys.stderr)
 
 
-def _shrink_one(text: str, args: argparse.Namespace,
-                progress: Optional[ProgressCallback] = None) -> Any:
+def _shrink_one(text: str, args: argparse.Namespace) -> Any:
     skip = getattr(args, "skip_names", None) or ()
-    keep_empty = getattr(args, "keep_empty", False)
     if getattr(args, "budget_tokens", None):
         return compress_to_token_budget(text, args.budget_tokens,
-                                        profile=args.profile,
-                                        keep_empty=keep_empty)
-    return compress(text, budget=args.budget, profile=args.profile, skip=skip,
-                    keep_empty=keep_empty, progress=progress)
-
-
-def _make_progress(args: argparse.Namespace
-                   ) -> Optional[Tuple[ProgressCallback, Callable[[], None]]]:
-    """--progress: per-strategy progress on stderr while the pipeline runs.
-    Only a real TTY gets it — a piped or redirected stderr would carry the
-    chatter into logs, and --json / --quiet must stay silent. The callback
-    sees only strategy names, so the compression result never changes.
-    Returns (report, finish), or None when progress is off."""
-    if not getattr(args, "progress", False) or getattr(args, "quiet", False) \
-            or getattr(args, "json", False):
-        return None
-    try:
-        if not sys.stderr.isatty():
-            return None
-    except (AttributeError, ValueError):   # replaced/closed stderr
-        return None
-    state = {"writes": 0}
-
-    def report(name: str, index: int, total: int) -> None:
-        state["writes"] += 1
-        # one stable line, overwritten in place; no timing, deterministic
-        sys.stderr.write("\rctxtrim: [{}/{}] {}".format(index + 1, total, name))
-        sys.stderr.flush()
-
-    def finish() -> None:
-        if state["writes"]:
-            sys.stderr.write("\n")
-            sys.stderr.flush()
-
-    return report, finish
+                                        profile=args.profile)
+    return compress(text, budget=args.budget, profile=args.profile, skip=skip)
 
 
 def _parse_skip(raw: Optional[str]) -> Optional[List[str]]:
@@ -5188,12 +4910,6 @@ def _stream_preflight(args: argparse.Namespace) -> Optional[str]:
         return "--stream cannot be combined with --digest-only; drop --stream"
     if getattr(args, "wrap", None) is not None:
         return "--stream cannot be combined with --wrap; drop --stream"
-    if getattr(args, "progress", False):
-        return "--stream cannot be combined with --progress (chunks stream " \
-               "uncompressed sizes only); drop --progress"
-    if getattr(args, "keep_empty", False):
-        return "--stream cannot be combined with --keep-empty (the JSON " \
-               "strategies do not stream); drop --keep-empty"
     skip = _parse_skip(getattr(args, "skip", None))
     non_stream = [n for n in (skip or []) if n not in STREAM_STRATEGY_NAMES]
     if non_stream:
@@ -5254,8 +4970,7 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     if args.path and os.path.isdir(args.path):
         for flag, name in ((args.digest_only, "--digest-only"),
                            (args.diff, "--diff"),
-                           (args.wrap, "--wrap"),
-                           (args.progress, "--progress")):
+                           (args.wrap, "--wrap")):
             if flag is not None and flag is not False:
                 print("error: {} is single-file only; directory batching "
                       "does not support it".format(name), file=sys.stderr)
@@ -5293,10 +5008,7 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
             _print_digest_card(card)
         return 0
     if args.diff:
-        progress = _make_progress(args)
-        res = _shrink_one(text, args, progress=progress[0] if progress else None)
-        if progress:
-            progress[1]()
+        res = _shrink_one(text, args)
         _print_unified_diff(text, res.text)
         if not args.quiet:
             print("---", file=sys.stderr)
@@ -5305,14 +5017,11 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
                     "{}: {}->{} ({})".format(s.strategy, s.before, s.after, s.note)
                     for s in res.steps)), file=sys.stderr)
         return 0
-    progress = _make_progress(args)
     try:
-        res = _shrink_one(text, args, progress=progress[0] if progress else None)
+        res = _shrink_one(text, args)
     except ValueError as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 3
-    if progress:
-        progress[1]()
     # --wrap: frame the output as untrusted (labelled, with a digest of the
     # body). Default label = the input path (stdin: <stdin>). Honest limit:
     # it cannot stop a forged end marker inside the body itself — treat the
@@ -5737,27 +5446,18 @@ def _cmd_why(args: argparse.Namespace) -> int:
         return 3
     encoding = _encoding_arg(args)
     skip = _parse_skip(getattr(args, "skip", None)) or []
-    # a configured token budget (env/config/flag) makes shrink escalate; the
-    # same plan decides what this replay runs, so the numbers still match
-    replay_profile, replay_budget = args.profile, args.budget
-    planned_tokens = getattr(args, "budget_tokens", None)
-    if planned_tokens and replay_budget is None:
-        replay_profile, replay_budget, _res = _token_budget_plan(
-            text, planned_tokens, replay_profile, keep_empty=args.keep_empty)
-    resolved = resolve_profile(text, replay_budget)
+    resolved = resolve_profile(text, args.budget)
     # report the profile the pipeline actually replays (auto -> resolved)
-    effective = resolved if replay_profile == "auto" else replay_profile
+    effective = resolved if args.profile == "auto" else args.profile
     if args.all:
         mode = "independent"
-        entries = explain_strategies(text, profile="all", mode="independent",
-                                     keep_empty=args.keep_empty)
+        entries = explain_strategies(text, profile="all", mode="independent")
     else:
         mode = "pipeline"
         try:
-            entries = explain_strategies(text, profile=replay_profile,
-                                         budget=replay_budget, mode="pipeline",
-                                         skip=skip,
-                                         keep_empty=args.keep_empty)
+            entries = explain_strategies(text, profile=args.profile,
+                                         budget=args.budget, mode="pipeline",
+                                         skip=skip)
         except ValueError as exc:
             print("error: {}".format(exc), file=sys.stderr)
             return 3
@@ -5772,8 +5472,6 @@ def _cmd_why(args: argparse.Namespace) -> int:
             "est_tokens": estimate_tokens(text),
             "strategies": entries,
         }
-        if planned_tokens:
-            report["budget_tokens"] = planned_tokens
         if skip:
             report["skipped"] = list(skip)
         if encoding:
@@ -5786,8 +5484,7 @@ def _cmd_why(args: argparse.Namespace) -> int:
     else:
         scope = ("pipeline replay of profile {}{} (numbers match shrink)"
                  .format(effective,
-                         " (auto resolved)" if replay_profile == "auto"
-                         else ""))
+                         " (auto resolved)" if args.profile == "auto" else ""))
     print("ctxtrim why: {} | {} | {} chars".format(label, scope, len(text)))
     for e in entries:
         state = "HIT   {} -> {}".format(e["before"], e["after"]) \
@@ -6155,14 +5852,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--encoding", default=None, metavar="CODEC",
                     help="explicit opt-in input transcode, e.g. gbk, "
                          "shift_jis (default: UTF-8, byte-identical path)")
-    sp.add_argument("--keep-empty", action="store_true",
-                    help="keep JSON null/\"\"/[]/{} fields where they are "
-                         "(the default drops them) — for consumers that read "
-                         "the output against a fixed schema")
-    sp.add_argument("--progress", action="store_true",
-                    help="show per-strategy progress on stderr while "
-                         "shrinking (TTY only: silent on pipes, with "
-                         "--json, and under --quiet)")
     sp.add_argument("--quiet", action="store_true", help="no stderr commentary")
     sp.add_argument("--stats-only", action="store_true",
                     help="print only the summary line, not the content")
@@ -6223,19 +5912,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="judge every strategy independently against the "
                          "original text (labelled; not pipeline numbers)")
     wp.add_argument("--profile", choices=["safe", "balanced", "tight", "auto"],
-                    default=None,
-                    help="replay this profile's pipeline (default: auto, "
-                         "or the CTXTRIM_PROFILE / config layer)")
+                    default="auto",
+                    help="replay this profile's pipeline (default: auto)")
     wp.add_argument("--budget", type=int, default=None, metavar="N",
                     help="replay the pipeline with this character budget")
-    wp.add_argument("--budget-tokens", type=int, default=None, metavar="N",
-                    help="replay the escalation a token budget produces "
-                         "(default: the CTXTRIM_BUDGET_TOKENS layer)")
     wp.add_argument("--skip", default=None, metavar="NAME[,NAME]",
                     help="skip strategies by name (same set as shrink --skip)")
-    wp.add_argument("--keep-empty", action="store_true",
-                    help="replay the pipeline the way shrink --keep-empty "
-                         "runs it")
     wp.add_argument("--json", action="store_true")
     wp.add_argument("--compact", action="store_true",
                     help="with --json: one-line output (json.loads-equal)")
@@ -6328,13 +6010,11 @@ def _apply_config(args: argparse.Namespace) -> None:
     """Fill unset CLI options from .ctxtrim.json (CLI always wins), then fall
     back to the built-in defaults."""
     cfg = load_config()
-    if args.cmd in ("shrink", "why"):
+    if args.cmd == "shrink":
         if args.profile is None and cfg.get("profile"):
             args.profile = cfg["profile"]
         if args.budget is None and cfg.get("budget"):
             args.budget = cfg["budget"]
-        if args.budget_tokens is None and cfg.get("budget_tokens"):
-            args.budget_tokens = cfg["budget_tokens"]
         if args.profile is None:
             args.profile = "auto"
         if args.profile not in ("safe", "balanced", "tight", "auto"):
@@ -6375,11 +6055,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2  # same code argparse used to exit with on missing subcommand
     _apply_config(args)
     try:
-        if args.cmd == "why":
-            if args.budget is not None and args.budget_tokens is not None:
-                print("error: --budget (chars) and --budget-tokens are "
-                      "mutually exclusive — pick one", file=sys.stderr)
-                return 3
         if args.cmd == "shrink":
             if args.in_place and args.out:
                 print("error: --in-place and -o/--out are mutually exclusive",
