@@ -1,0 +1,20 @@
+2026-03-01 08:00:01 INFO worker-1 heartbeat ok latency=12ms
+2026-03-01 08:00:01 INFO worker-2 heartbeat ok latency=11ms
+2026-03-01 08:00:02 INFO worker-1 heartbeat ok latency=12ms
+2026-03-01 08:00:02 INFO worker-2 heartbeat ok latency=13ms
+2026-03-01 08:00:03 INFO worker-1 heartbeat ok latency=12ms
+2026-03-01 08:00:03 INFO worker-2 heartbeat ok latency=12ms
+2026-03-01 08:00:04 WARN retry queue depth=3 attempt=1
+2026-03-01 08:00:04 WARN retry queue depth=3 attempt=2
+2026-03-01 08:00:05 ERROR db timeout after 5000ms host=db-1.internal
+2026-03-01 08:00:05 ERROR db timeout after 5000ms host=db-1.internal
+2026-03-01 08:00:06 INFO reconnect ok host=db-1.internal
+2026-03-01 08:00:07 INFO GET /api/v1/items 200 512ms
+2026-03-01 08:00:07 INFO GET /api/v1/items 200 498ms
+2026-03-01 08:00:08 INFO GET /api/v1/items 200 505ms
+2026-03-01 08:00:09 INFO POST /api/v1/items 201 620ms
+2026-03-01 08:00:10 ERROR unhandled exception path=/api/v1/items trace=7f3a
+2026-03-01 08:00:11 INFO GET /healthz 200 3ms
+2026-03-01 08:00:12 INFO GET /healthz 200 2ms
+2026-03-01 08:00:13 INFO GET /healthz 200 3ms
+2026-03-01 08:00:14 INFO shutdown signal received drain=30s

@@ -3,6 +3,125 @@
 > 每批 20 点（或该批实际规模），由 multica「ctxtrim 升级特种小组」执行。
 > 协议见 [upgrade-program.md](upgrade-program.md)。
 
+## Batch 5 · v0.6.0 修既有缺陷·结构化收缩·审计可扩展（2026-11-30，20 点，完成率 100%）
+
+主题：先清 Batch 4 复核留下的四个既有缺陷（池 61–64，下批优先项全部落地），再上
+结构化收缩（XML/HTML、CSV/TSV、SQL/trace、hexdump、路径前缀、data-URI）与审计
+扩展（自定义规则文件、熵增强 secret 检测、journal 防截断锚）。测试 386 → 635
+（+249）。提交哈希由批次提交后的补记提交写入本行（Batch 4 先例）。
+
+### 执行人与签核
+
+全程 zcode 运行时。同一工作树，五段串行，组长逐段点名：段 1 安全工程师（#1–6）、
+段 2 策略工程师（#7–16）、段 3 安全工程师（盲区修复 + 段 2 对抗自查）、段 4 测试官
+（#17–19 + 首次终门）、段 5 文档官（#20 + 全量文档 + 版本 0.6.0）。两次追加小修：
+`why` 接入 env 层（组长裁决，策略工程师）、json_compact marker 回读（#17 门禁查出
+批内修复，策略工程师）；一次审核员打回（P1，策略工程师修复）。质量门由测试官执行
+（协议第 5 步），组长每段独立复跑，终门后在打回修复树上再复跑一遍，数字一致。
+独立复审由审核员执行（本批新增角色，用户 2026-11-30 协议修订：质量门全绿 + 审核员
+签字后授权 push；对外发帖/建 PR/发 PyPI 仍禁止）。
+
+### 清单（20 点）
+
+| # | 池 | 优化点 | 状态 | 备注 |
+|---|---|---|---|---|
+| 1 | 61 | journal 末尾截断检测 | ✅ | `verify --expect-head SEQ/HASH`：不符退出 2；JSON 报告带链头；`shrink --journal` stderr 打印新链头 |
+| 2 | 62 | stdout 逐字节精确 | ✅ | LF 进 LF 出、CRLF 进 CRLF 出、不追加换行；`--wrap` 的 sha256 可对 Windows 管道输出核对 |
+| 3 | 63 | CRLF 节省率口径 | ✅ | original/final/token/trail 统一按返回字节计；未触发的 CRLF 输入节省率恰 0.0 |
+| 4 | 64 | `split --names` 多余名字 | ✅ | 多于 `--need` 退出 3 并指名多余项；不足时行为不变 |
+| 5 | 21 | 自定义规则 `.ctxtrim-rules.json` | ✅ | 只增不减、撞内置 id 整文件拒；ReDoS 静态预算（82 敌意全拒、47 常规全收、40 万字符敌意长行实测线性）；只自动发现 `~`，被审计目录不隐式加载 |
+| 6 | 22 | 熵增强 secret 检测 | ✅ | `private-key-block` + `high-entropy-secret`（整数精确算术）；合成语料召回 93.3%→95.8%、良性 262 行零误报；`tools/secret_eval.py` 可复现 |
+| 7 | 34 | 环境变量配置层 | ✅ | `CTXTRIM_PROFILE`/`CTXTRIM_BUDGET_TOKENS`；默认 < env < 配置文件 < CLI；`why` 同层接入（追加修复） |
+| 8 | 9 | 长路径公共前缀折叠 | ✅ | `path_fold`：gcc/tsc/`-->`/Windows 带空格四形态；前缀+所示=原路径可还原 |
+| 9 | 7 | data-URI 图片元摘要 | ✅ | `image_meta`：png/jpeg/gif/webp magic-byte 嗅探（声明的 MIME 不可信）；只解码头部窗口，源码自检不破 |
+| 10 | 31 | MCP resources | ✅ | `ctxtrim://rules` + `ctxtrim://journal`（仅回 verify 摘要不回原文）；未知 URI -32602 |
+| 11 | 19 | `--progress` | ✅ | 仅 stderr 为 TTY；确定性单行刷新；管道/`--json`/`--quiet` 零输出 |
+| 12 | 44 | `--keep-empty` | ✅ | 保留 JSON 空字段；默认行为不变；与 `--stream` 同给退出 3 |
+| 13 | 8 | hexdump 重复行归并 | ✅ | `hexdump_fold`：同字节行 + 偏移恒定步进才折叠；xd/od 版式均测 |
+| 14 | 5 | XML/HTML 收缩 | ✅ | `xml_compact`：区间切除不重序列化；返回前重解析核对账目，可疑即原样返回；嵌套兄弟折叠见「如实记录」P1 |
+| 15 | 4 | CSV/TSV 列裁剪 | ✅ | `csv_trim`：删全空列、裁对齐 padding；csv 模块往返逐值核对 |
+| 16 | 6 | SQL/trace 同构去重 | ✅ | `shape_dedupe`：字面量归一；行折叠带门控，块折叠要求最小周期；静默丢行缺陷见「如实记录」 |
+| 17 | 18 | 幂等性保证 | ✅ | 先 ❌（json_compact marker 两类真实违例，xfail 钉住）→ 批内修复 → xfail 翻正硬断言，见「如实记录」 |
+| 18 | 48 | fuzz 语料库 | ✅ | `tools/fuzz.py` 固定种子确定性变异 + 崩溃自动落盘；冒烟首跑即抓到 sniff 路径 RecursionError 真崩溃并修复 |
+| 19 | 54 | 多版本 Python 自检 | ✅ | `tools/py_compat.py`：`py -0p` 发现解释器逐个语法/冒烟，缺失 informational，退出码语义 0/1/2 |
+| 20 | 32 | PowerShell 用法 + 退出码对照 | ✅ | `docs/powershell.md` 新页；每条命令在 PowerShell 5.1 实跑，输出与 `$LASTEXITCODE` 来自真实运行 |
+
+### 质量门（测试官终门 + 组长在打回修复树上复跑，数字一致）
+
+| 项 | 结果 |
+|---|---|
+| `python -m unittest discover -s tests` | **635 项 OK**，零失败零 xfail（386 → 635，+249） |
+| `python tools/benchmark.py --check` | 7/7；ndjson_log 18.4%→**99.0%**（shape_dedupe/hexdump_fold 主贡献） |
+| `python tools/build_single.py --check` | 279185 chars，与新鲜构建一致 |
+| wheel | `ctxtrim-0.6.0-py3-none-any.whl` 构建成功 |
+| `python tools/secret_eval.py` | 召回 95.8%（112→115/120），良性 262 行零误报，5 条漏报逐条归因 |
+| `python tools/py_compat.py` | 本机 3.11 语法/冒烟过；3.9/3.10/3.12/3.13 未装（informational） |
+| journal 快检 | `verify` 0 → `--expect-head` 正确链头 0 → 篡改值 2 |
+| `python tools/gen_api_docs.py --check` | 0（742 行） |
+
+### 批外提交（用户 2026-11-30 穿插在 `main`，审核员评审基线据此定为 025d96e → 工作树全量）
+
+- `e21aea0`：修 CI 空 stdin（自动探测空管道退出 3）——整文件提交顺带带走了段 1
+  未提交的 #1/#2/#4 的 CLI 改动而未带 `journal.py`，HEAD 一度不自洽，`0abd054`
+  收走 journal 半边后恢复。
+- `0abd054`：journal verify 链头 + 重建单文件；`3292b0f`：action composite 显式 shell。
+- `88cc76f`：**协议修订**（新增审核员角色；质量门全绿 + 审核员签字后授权
+  `pull --rebase --autostash` + push，禁 force；对外发帖/建 PR/发 PyPI 仍禁止）
+  并收走段 2 中期代码；`cd674b9`：同步生成物；`363e3de`：AI-8 批次按协议第 1 步
+  跳过（锁被本批持有，见跳过记录）。
+- 停等事故（两次）：段 2 首个 run（连同组长）死在 11-30 12:18 的用量上限，限额
+  14:00 重置；测试官首个 run（连同组长）死在 17:13，限额 19:00 重置。均由重触发
+  run 收口，工作无损失。
+
+### 如实记录
+
+- **#17 幂等性先 ❌ 后 ✅**：门禁查出 json_compact 不认自己上一遍留下的 marker——
+  G1 elision 计数被二次折叠改写（省略数不可还原）、G2 截断 sha 每遍重算永不收敛
+  （第二遍起不再指向被截原文）。先以 3 个 `expectedFailure` 钉住理想性质（断言即
+  理想，不放宽），批内修复（回读识别自身 marker 形状：完整形状 + 摘要可解析 +
+  锚定末尾；长得像的用户内容原样保留，宁可少压绝不说谎）后翻正为
+  `TestMarkerRoundTrip` 硬断言。
+- **审核员打回 P1（已修，定点复审后签核）**：`xml_compact` 子树大小按文档序累加，
+  父拿到的是未含孙元素的半成品——被折叠兄弟嵌套 ≥4 层时 elided 少算，重解析账目
+  失败，整篇静默放弃（折叠、注释删除、空白删除连带失效）。fail-closed 兜底把
+  「损坏」降级成了「静默不动」，但静默不动同样是缺陷；唯一测试用 JUnit 形态
+  （深度 3）没钉到。修复 = 后序遍历（`reversed(elements)`）；三形状恢复折叠
+  （713→611、738→628、HTML 665→571）且幂等，注释删除同步恢复。教训：**测试形状
+  等于实现者的心理模型，回归要覆盖实现没想过的深度与形态**。
+- **审核员探针发现两级嵌套残余（批内已修）**：P1 修复恢复折叠后，「外层 >20 同名
+  兄弟、其内又有 >20 同名兄弟」的两级嵌套仍整篇不动——内层被外层切走的折叠仍计入
+  elided，账目失败连坐整篇（现实对应 `<testsuites>`×N 的 CI 测试报告，不算罕见）。
+  修复：账目按最终生效 edits——落在已登记切除区间内的内层运行与间隙不再登记，内层
+  marker 与其切除同生共死，`runs` 只计最终输出真实存活的 marker。25×25 实测折叠
+  生效、账目逐位相符。
+- **该修复引入二次扫描，复审打回后改 bisect（批内已修）**：第一版 `_in_cut` 对
+  `cuts` 线性扫描，「每层 ≤20 兄弟、叶层 21 项长运行、带缩进」形状上 O(N×C)——
+  486 KB 文档 7.7s（组长复现 7.58s）。改 `bisect`（cuts 两两不相交是既有性质）后
+  同形状 0.53–0.63s，近 30 万元素上限 2.05s，倍增实测线性；新增性能回归（宽松
+  上界 + 结构化计数 + `CTXTRIM_SKIP_PERF` 跳过）。教训：**同族缺陷的两轮修复间隔
+  里，性能探针要按最坏构造专项建形——三方 25×25 的小夹具都对它免疫**。
+- **抽查陷阱备忘**：XML 省略 marker 本身是注释——抽查断言要按内容（如 `drop me`）
+  而不是按标记形状（`<!--`）。组长与测试官在打回复核当天各踩一次同款，均靠复查
+  夹具澄清，未造成误派返工。
+- **空 stdin 口径纠偏**：退出 3 仅限「无路径 + 自动探测 + 空」；显式 `--stdin`/`-`
+  接受空输入退出 0。文档官写文实测纠偏（此前 CHANGELOG 拟稿口径有误），组长三向
+  复测确认。
+- **段 3 对抗自查修掉的三个真 bug**（安全工程师，均有回归）：`shape_dedupe` 收益
+  不足时整段静默丢弃（违反不变量 4）；`xml_compact` inline 空白误删（渲染含义
+  改变）；`xml_compact` 注释终止边界与 HTML5 不一致导致注释内文本走私可见。
+- **未验证项**：Windows 真实控制台（TTY）的 LF 渲染与 `--progress` 单行刷新——
+  本地只能验证管道/重定向，待用户有便时抽看一眼。
+- **池外顺带修复**：MCP stdio 在 GBK 代码页下的乱码（两处入口走字节层 UTF-8）；
+  `ctxtrim_shrink` 缺 `compress_to_token_budget` import；提前关闭管道不再退出 3
+  跳过写盘（安静完成，退出 0）；journal 三类崩溃样本（非对象行、多字节截断、
+  缺换行粘连）；`--explain` 打印自定义正则前消毒；build_single 多行导入残留；
+  单文件命名空间冲突（`PROFILE_NAMES` 改名）；schema 枚举同步 6 个新策略；
+  `why --quiet` 文档缺陷（该旗标从未存在）；CHANGELOG `split` 措辞（丢弃而非错配）。
+- **入池备忘（Batch 6）**：hex/UUID/base32 与 `glpat-` 短 token 专用前缀规则；熵
+  阈值调参（明确误报预算）；显式 `--rules FILE` 文件缺失改退出 3；`--stream` 下
+  budget 静默忽略改警告；`--preview` 对 CRLF 无尾换行输入的标记行换行符；XML
+  收集器每元素成本（池 70，低优先级）。
+
 ## Batch 4 · v0.5.0 机器可读·可解释·可审计（2026-11-30，20 点，完成率 100%）
 
 主题：被 harness、CI、MCP、IDE 一行接入。选点依据 report.md：≤3 年高星仓库 83% 为

@@ -5,7 +5,8 @@ no pip, no venv, no package manager. The file is produced by *concatenating*
 the package modules with deterministic, reviewed transformations:
 
 * relative imports (``from .x import y``) are dropped — everything shares
-  one namespace in the declared module order;
+  one namespace in the declared module order (multi-line parenthesized
+  relative imports are dropped whole, down to their closing parenthesis);
 * ``bench.main`` / ``completions.main`` are renamed (``bench_main`` /
   ``completions_main``) so cli.main wins the name;
 * mcp_server's ``journal_verify_text`` alias is folded back to
@@ -76,12 +77,22 @@ def _transform(module: str, source: str) -> str:
         source = source.replace(old, new)
     out_lines = []
     skip_main = False
+    skip_parens = 0   # >0 while inside a dropped multi-line relative import
     for line in source.splitlines():
         if skip_main:
             continue  # everything after an __main__ block is stripped
         stripped = line.strip()
+        if skip_parens:
+            # a continuation line of a dropped relative import: keep
+            # consuming until the parentheses close
+            skip_parens = max(0, skip_parens + line.count("(")
+                              - line.count(")"))
+            continue
         if stripped.startswith("from ."):
-            continue  # relative import: shared namespace provides the name
+            # relative import: the shared namespace provides the name; a
+            # parenthesized one spans several lines, drop them all
+            skip_parens = max(0, line.count("(") - line.count(")"))
+            continue
         if stripped.startswith("from __future__"):
             continue  # emitted once in the header
         if stripped.startswith("if __name__"):

@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from typing import Any, Dict, IO, List, Optional
 
 from . import __version__
-from .audit import Ruleset, audit_detailed, load_rules, redact, risk_score
+from .audit import Ruleset, audit_detailed, load_rules, redact, risk_score, rules_table
 from .budget import allocate_pairs
-from .journal import verify_text as journal_verify_text
+from .journal import verify, verify_text as journal_verify_text
 from .strategies import compress, compress_to_token_budget
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -46,6 +47,9 @@ TOOLS = [
                 "budget_tokens": {"type": "integer",
                                   "description": "soft budget in model tokens "
                                                  "(heuristic); overrides budget"},
+                "keep_empty": {"type": "boolean",
+                               "description": "keep JSON null/\"\"/[]/{} "
+                                              "fields (the default drops them)"},
                 "profile": {"type": "string",
                             "enum": ["safe", "balanced", "tight", "auto"],
                             "default": "auto"},
@@ -119,11 +123,13 @@ def _sha(data: str) -> str:
 def _tool_shrink(args: Dict[str, Any]) -> str:
     text = args["text"]
     profile = args.get("profile", "auto")
+    keep_empty = bool(args.get("keep_empty", False))
     if args.get("budget_tokens"):
         res = compress_to_token_budget(text, int(args["budget_tokens"]),
-                                       profile=profile)
+                                       profile=profile, keep_empty=keep_empty)
     else:
-        res = compress(text, budget=args.get("budget"), profile=profile)
+        res = compress(text, budget=args.get("budget"), profile=profile,
+                       keep_empty=keep_empty)
     report = {
         "original_chars": res.original_chars,
         "final_chars": res.final_chars,
@@ -148,6 +154,73 @@ def _active_rules() -> Ruleset:
         for warning in _RULESET.warnings:
             print("ctxtrim warning: {}".format(warning), file=sys.stderr)  # never stdout
     return _RULESET
+
+
+# ------------------------------------------------------------ MCP resources
+# Two readable resources, both summaries by design:
+#   ctxtrim://rules    — the audit rule table (id, severity, hint), the same
+#                        rows `ctxtrim rules --json` prints;
+#   ctxtrim://journal  — the verify summary (ok, records, chain head) of the
+#                        one journal named via CTXTRIM_JOURNAL at startup.
+#                        Never the record contents — a client that wants the
+#                        journal text reads the file itself and calls
+#                        ctxtrim_verify.
+RULES_RESOURCE_URI = "ctxtrim://rules"
+JOURNAL_RESOURCE_URI = "ctxtrim://journal"
+JOURNAL_ENV = "CTXTRIM_JOURNAL"
+
+_journal_state = {"loaded": False, "path": None}
+
+
+def _configured_journal() -> Optional[str]:
+    """The journal path this server was started with (CTXTRIM_JOURNAL), read
+    once; None when the variable is unset or empty."""
+    if not _journal_state["loaded"]:
+        _journal_state["loaded"] = True
+        raw = os.environ.get(JOURNAL_ENV, "").strip()
+        _journal_state["path"] = raw or None
+    return _journal_state["path"]
+
+
+def _resources() -> List[Dict[str, str]]:
+    """The resource descriptors for resources/list. The journal resource is
+    only offered when a journal was configured."""
+    out = [{
+        "uri": RULES_RESOURCE_URI,
+        "name": "audit rules",
+        "description": ("Every audit rule (id, severity, hint), custom rules "
+                        "included — the same table `ctxtrim rules --json` "
+                        "prints."),
+        "mimeType": "application/json",
+    }]
+    if _configured_journal() is not None:
+        out.append({
+            "uri": JOURNAL_RESOURCE_URI,
+            "name": "journal summary",
+            "description": ("Verification summary of the journal named via "
+                            "the {} environment variable: ok, record count, "
+                            "chain head — never the record contents."
+                            .format(JOURNAL_ENV)),
+            "mimeType": "application/json",
+        })
+    return out
+
+
+def _resource_read(uri: str) -> str:
+    """The JSON text of a known resource URI; KeyError for a resource this
+    server does not offer (unknown URI, or no journal configured)."""
+    if uri == RULES_RESOURCE_URI:
+        ruleset = _active_rules()
+        report: Dict[str, Any] = {
+            "ctxtrim_version": __version__,
+            "rules": rules_table(ruleset.rules),
+            "custom_rules": list(ruleset.custom_ids),
+        }
+        return json.dumps(report, ensure_ascii=False)
+    if uri == JOURNAL_RESOURCE_URI and _configured_journal() is not None:
+        summary = verify(_configured_journal())   # OSError: caller reports it
+        return json.dumps(summary, ensure_ascii=False)
+    raise KeyError(uri)
 
 
 def _tool_audit(args: Dict[str, Any]) -> str:
@@ -213,7 +286,7 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             else PROTOCOL_VERSION
         return ok({
             "protocolVersion": version,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": SERVER_INFO,
             "instructions": (
                 "ctxtrim deterministically shrinks tool text before it enters "
@@ -231,6 +304,21 @@ def _dispatch(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return ok({})
     if method == "tools/list":
         return ok({"tools": TOOLS})
+    if method == "resources/list":
+        return ok({"resources": _resources()})
+    if method == "resources/read":
+        params = msg.get("params") or {}
+        uri = params.get("uri", "")
+        try:
+            text = _resource_read(uri)
+        except KeyError:
+            return err(-32602, "unknown resource: {!r} (known: {}, {} when "
+                       "{} is set)".format(uri, RULES_RESOURCE_URI,
+                                           JOURNAL_RESOURCE_URI, JOURNAL_ENV))
+        except OSError as exc:
+            return err(-32602, "journal not readable: {}".format(exc))
+        return ok({"contents": [{"uri": uri, "mimeType": "application/json",
+                                 "text": text}]})
     if method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name", "")

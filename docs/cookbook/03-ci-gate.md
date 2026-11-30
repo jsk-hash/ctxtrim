@@ -70,7 +70,7 @@ Exit code: **2**
 $ python -c "import json; r=json.load(open('audit.sarif'))['runs'][0]; print('driver', r['tool']['driver']['name'], '| rules', len(r['tool']['driver']['rules'])); print('properties', r['properties']); [print(json.dumps(x)) for x in r['results'][:2]]"
 ```
 ```text
-driver ctxtrim | rules 12
+driver ctxtrim | rules 14
 properties {'suppressed': 0}
 {"ruleId": "ctxtrim/credential-literal", "ruleIndex": 8, "level": "error", "message": {"text": "rule credential-literal hit 1 time(s) on line(s) 7"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "untrusted.txt"}, "region": {"startLine": 7}}}]}
 {"ruleId": "ctxtrim/exfiltration-pipe", "ruleIndex": 6, "level": "error", "message": {"text": "rule exfiltration-pipe hit 1 time(s) on line(s) 5"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "untrusted.txt"}, "region": {"startLine": 5}}}]}
@@ -166,7 +166,7 @@ pytest_stream: saved 98.3% (floor 80%) OK
 go_test: saved 99.5% (floor 55%) OK
 diff_context: saved 97.5% (floor 90%) OK
 ansi_log: saved 99.0% (floor 60%) OK
-ndjson_log: saved 18.4% (floor 15%) OK
+ndjson_log: saved 99.0% (floor 15%) OK
 ```
 
 Exit code: **0** — every built-in workload stays above its compression floor,

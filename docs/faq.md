@@ -59,9 +59,17 @@ JSON 解析、前缀/堆栈/测试折叠、预算截断需要全文——那些�
 控制范围。写盘统一 UTF-8、保留原有换行风格。
 
 **Q: 支持 Windows / 中文 / CRLF 吗？**
-支持。Windows 管道输出自动切 UTF-8（控制台保留原编码但绝不崩）；CRLF 输入
-还原为一致的 CRLF（标记行也是）；任意 Unicode 内容按 UTF-8 处理，非法
-字节用替换字符解码，不会抛异常。
+支持。0.6.0 起 stdout 走字节层：管道与重定向一律 UTF-8 加 LF（控制台直接
+输出也不崩）；CRLF 输入还原为一致的 CRLF（标记行也是），LF 输入保持 LF，
+不追加尾换行；任意 Unicode 内容按 UTF-8 处理，非法字节用替换字符解码，
+不会抛异常。PowerShell 用法与坑另有专页：
+[docs/powershell.md](powershell.md)。
+
+**Q: 不想每次都敲 `--profile`，能配默认值吗？**
+能，三个层级：环境变量 `CTXTRIM_PROFILE` / `CTXTRIM_BUDGET_TOKENS`，
+`~/.ctxtrim.json` / `./.ctxtrim.json` 配置文件，以及 CLI 旗标。优先级
+默认 < 环境变量 < home 配置 < 项目配置 < CLI。环境变量非法时警告并忽略，
+`ctxtrim why` 读同一层——它的解释始终与 `shrink` 的实际行为一致。
 
 **Q: 最低 Python 版本？**
 3.9–3.14，任意 OS，零依赖。安装即用：`pip install ctxtrim`。
@@ -75,9 +83,11 @@ JSON 解析、前缀/堆栈/测试折叠、预算截断需要全文——那些�
 **Q: `-o` 已经写了文件，为什么 stdout 还打印了一遍？**
 设计如此：`-o` 和 `--in-place` 在写文件之外仍输出结果，`ctxtrim init`
 生成的 hook 片段因此带着 `>/dev/null`。只想要文件就加 `--quiet >/dev/null`，
-或者用 `--stats-only -o FILE`（stdout 只留一行摘要）。另外请用 `-o` 而不是
-`>` 重定向：stdout 是文本流，Windows 上换行会被写成 CRLF，CRLF 输入甚至会
-变成 `\r\r\n`；`-o` 写出的字节与压缩结果完全一致。
+或者用 `--stats-only -o FILE`（stdout 只留一行摘要）。字节精确性方面，
+0.6.0 起 stdout 也是逐字节的（LF 进 LF 出、CRLF 进 CRLF 出、不追加尾换行），
+bash/cmd 的 `>` 重定向拿到与 `-o` 相同的字节；但 PowerShell 自己的 `>` 和
+`Out-File` 会先解码再重新编码（默认 UTF-16），要落盘请用 `-o` 或
+[docs/powershell.md](powershell.md) 里的原生写法。
 
 **Q: 日志不是 UTF-8（比如 GBK）怎么办？**
 默认按 UTF-8 读，解不出的字节会变成替换字符（不会崩溃，但中文会变乱码）。
@@ -111,6 +121,8 @@ JSON 解析、前缀/堆栈/测试折叠、预算截断需要全文——那些�
 **Q: journal 能防止别人改日志吗？**
 能发现、不能阻止：SHA-256 哈希链让 `verify` 精确指出第一条被编辑、被打乱
 顺序、或前一条被删掉的记录（退出 2）。两条如实的边界：拥有写权限的人可以
-追加新的合法记录；只保留前面记录、截掉末尾的 journal 仍然验证通过——要发现
-这种截断，请把最新的 `seq` 和 `hash` 记在别处（CI 变量、签名 tag 或另一份
-镜像）。
+追加新的合法记录；只保留前面记录、截掉末尾的 journal 仍然验证通过——
+0.6.0 起可以把最新的 `seq` 和 `hash` 记在别处（CI 变量、签名 tag 或另一份
+镜像），再用 `verify --expect-head SEQ/HASH` 钉住链头：journal 不再以被钉
+的链头结尾就退出 2。链头哪里拿？`verify --stats`、`verify --json` 的
+`head` 字段、每次 `shrink --journal` 的 stderr 都会打印。

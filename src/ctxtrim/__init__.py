@@ -12,7 +12,7 @@ from .journal import Journal, stats, verify, verify_text
 from .strategies import (CompressResult, Step, compress, compress_stream,
                          compress_to_token_budget, estimate_tokens)
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "allocate",

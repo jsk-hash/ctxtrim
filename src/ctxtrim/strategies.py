@@ -18,6 +18,7 @@ import csv
 import hashlib
 import json
 import re
+from bisect import bisect_right, insort
 from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -386,6 +387,29 @@ def _dup_value_counts(items: List[Any]) -> Counter:
     return counter
 
 
+# A string value that ENDS with exactly the trim marker json_compact emits
+# is pass-N output re-read: the marker names the original payload's sha,
+# and re-truncating would hash text that already contains a marker — the
+# sha would stop naming the payload (G2). Detection is deliberately
+# conservative: the full marker shape with a parseable hex digest, anchored
+# at the very end of the value, nothing looser.
+_STRING_MARKER_TAIL_RE = re.compile(
+    r"\[ctxtrim string \+\d{1,10} chars sha256=[0-9a-f]{16}\]\Z")
+
+
+def _has_elision_marker(items: List[Any]) -> bool:
+    """Does this list already carry an array-elision marker (a dict with
+    exactly the one key "ctxtrim_elided" mapped to an integer)? Such a list
+    is pass-N output re-read: re-eliding it would rewrite the count the
+    marker states (G1), so the caller leaves the list exactly as it is."""
+    for item in items:
+        if isinstance(item, dict) and len(item) == 1 \
+                and isinstance(item.get("ctxtrim_elided"), int) \
+                and not isinstance(item.get("ctxtrim_elided"), bool):
+            return True
+    return False
+
+
 def _compact_json(node: Any,
                   dup_counts: Optional[Counter] = None,
                   dup_seen: Optional[Dict[str, int]] = None,
@@ -397,7 +421,12 @@ def _compact_json(node: Any,
     array_keep / value_truncate override the default limits (used by the
     budget-aware json_budget strategy to shrink progressively harder).
     keep_empty keeps null / "" / [] / {} fields where they are (for
-    consumers that read the document against a fixed schema)."""
+    consumers that read the document against a fixed schema).
+
+    json_compact's own output is a fixed point: a value that already ends
+    with the trim marker is never re-truncated or re-hashed (G2), and a
+    list that already carries an elision marker is never re-elided (G1) —
+    a marker's bytes and count stay exactly as they were written."""
     keep = _ARRAY_KEEP if array_keep is None else array_keep
     trunc = _VALUE_TRUNCATE if value_truncate is None else value_truncate
     saved = 0
@@ -413,8 +442,8 @@ def _compact_json(node: Any,
             out[k] = nv
         return out, saved
     if isinstance(node, list):
-        counts = _dup_value_counts(node)
-        if len(node) > keep * 2:
+        if len(node) > keep * 2 and not _has_elision_marker(node):
+            counts = _dup_value_counts(node)
             head = node[:keep]
             tail = node[-keep:]
             elided = len(node) - keep * 2
@@ -429,6 +458,7 @@ def _compact_json(node: Any,
             saved += len(dropped) - len(json.dumps(kept_head + marker_list + kept_tail,
                                                    ensure_ascii=False))
             return kept_head + marker_list + kept_tail, saved
+        counts = _dup_value_counts(node)
         seen: Dict[str, int] = {}
         out_items = []
         for item in node:
@@ -438,6 +468,12 @@ def _compact_json(node: Any,
             out_items.append(ni)
         return out_items, saved
     if isinstance(node, str):
+        if _STRING_MARKER_TAIL_RE.search(node):
+            # pass-N output re-read: the marker names the ORIGINAL payload's
+            # sha — re-truncating would re-hash already-marked text and the
+            # marker would stop telling the truth (G2).  Its bytes are
+            # stable from the pass that created them.
+            return node, saved
         if dup_counts is not None and dup_seen is not None \
                 and len(node) >= _DUP_VALUE_MIN \
                 and dup_counts.get(node, 0) >= _DUP_VALUE_COUNT:
@@ -466,6 +502,8 @@ def _parse_maybe(v: str) -> Optional[Any]:
         return json.loads(s)
     except ValueError:
         return None
+    except RecursionError:
+        return None  # absurdly deep nesting: treat as not JSON
 
 
 def _compact_ndjson(text: str, keep_empty: bool = False) -> Optional[Tuple[str, int, int]]:
@@ -723,11 +761,20 @@ def _collect_xml(text: str) -> Optional[_Markup]:
         end = _xml_tag_end(data, i)
         if end < 0:
             raise _MarkupAbort()
-        _open_node(name, i, end, data[end - 2:end] == b"/", attrs,
+        _open_node(name, i, end, data[end - 2:end] == b"/>", attrs,
                    stack, roots, elements)
 
     def end(name: str) -> None:
-        node = stack.pop()
+        node = stack[-1] if stack else None
+        if node is None or node.name != name:
+            # expat reports an end for self-closed elements too, with its
+            # byte index after the tag; the start handler closed it already
+            # (empty=True) — ignore when that is the element just registered
+            recent = elements[-1] if elements else None
+            if recent is not None and recent.empty and recent.name == name:
+                return
+            raise _MarkupAbort()       # a close without its open: tag soup
+        stack.pop()
         i = parser.CurrentByteIndex
         raw = name.encode("utf-8")
         after = i + 2 + len(raw)
@@ -814,6 +861,13 @@ class _HtmlCollector(HTMLParser):
         close = _HTML_COMMENT_CLOSE.search(self.text, start + 4)
         if not self.text.startswith("<!--", start) or close is None:
             raise _MarkupAbort()     # a bogus comment (<!foo>, <?foo?>): not ours to cut
+        strict = self.text.find("-->", start + 4)
+        if strict < 0 or strict + 3 != close.end():
+            # html.parser also ends a comment at "-- >", but HTML5 and every
+            # browser end it at the first "-->" only. Where the two differ,
+            # text the browser hides inside the comment would survive the
+            # cut as visible content — leave the document alone.
+            raise _MarkupAbort()
         (self.stack[-1].comments if self.stack else self.comments).append(
             (start, close.end()))
 
@@ -863,12 +917,35 @@ def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
             edits.append((s, e, None))
             dropped += 1
 
-    for node in elements:                      # subtree sizes, children first
+    # Subtree sizes: reversed document order is post-order — every
+    # descendant is in `elements` after its ancestor, so reversed, a node's
+    # own subtree is final before its size reaches the parent.  In plain
+    # document order a parent received the child's size before the child
+    # had accumulated its own children, and any folded sibling nested two
+    # or more levels deep undercounted its elided nodes — the reparse
+    # account then failed and the whole compaction silently bailed.
+    for node in reversed(elements):
         if node.parent is not None:
             node.parent.size += node.size
     keep = _XML_SIBLING_KEEP
     elided = runs = gaps = 0
     tags: Counter = Counter()
+    # fold spans, kept sorted by start (parallel ends).  They are pairwise
+    # disjoint — an inner run inside an outer cut is absorbed and never
+    # registered — so the candidate for *pos* is the last one whose start
+    # is <= pos, found by bisect: O(log n) on documents with thousands of
+    # folds (a linear scan made wide shallow trees quadratic).
+    cuts_starts: List[int] = []
+    cuts_ends: List[int] = []
+
+    def _in_cut(pos: int) -> bool:
+        """Is *pos* inside a span an outer fold already removes?  Edits
+        there are absorbed by the bigger cut — registering and tallying
+        them would count their nodes and markers twice and break the
+        reparse account (two-level nested runs used to bail whole)."""
+        i = bisect_right(cuts_starts, pos) - 1
+        return i >= 0 and pos < cuts_ends[i]
+
     for node in elements:
         kids = node.children
         if not kids:
@@ -890,24 +967,29 @@ def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
             continue             # mixed content or preserve: nothing is touched
         # In (X)HTML the whitespace between two inline elements is rendered
         # (a space); everywhere else in element-only content it is not. So a
-        # gap is dropped unless inline elements sit on both of its sides —
-        # comments do not count, they are on their way out.
-        upcoming = [False] * len(spans)      # inline? of the next element
-        flag = False
-        for idx in range(len(spans) - 1, -1, -1):
-            upcoming[idx] = flag
-            if spans[idx][2] is not None:
-                flag = spans[idx][2]
+        # gap is dropped unless the elements on BOTH of its sides are inline
+        # — comments do not count, they are on their way out. The same rule
+        # guards the edges of the content: the gaps before the first and
+        # after the last child stay when that child is inline, because a
+        # renderer can show them too.
+        element_spans = [(s, e, inline) for s, e, inline in spans
+                         if inline is not None]
+        first_inline = bool(element_spans[0][2]) if element_spans else False
+        last_inline = bool(element_spans[-1][2]) if element_spans else False
         pos = node.open_end
         prev_inline = False
         for idx, (s, e, is_inline) in enumerate(spans):
-            if s > pos and not (prev_inline and upcoming[idx]):
-                edits.append((pos, s, None))
-                gaps += 1
+            if s > pos:
+                gap_keep = (prev_inline and is_inline is True) \
+                    or (idx == 0 and first_inline)   # the gap before the first child
+                if not gap_keep and not (_in_cut(pos) or _in_cut(s - 1)):
+                    edits.append((pos, s, None))
+                    gaps += 1
             pos = e
             if is_inline is not None:
-                prev_inline = is_inline
-        if node.close_start > pos:
+                prev_inline = bool(is_inline)
+        if node.close_start > pos and not last_inline \
+                and not (_in_cut(pos) or _in_cut(node.close_start - 1)):
             edits.append((pos, node.close_start, None))
             gaps += 1
         i = 0
@@ -918,12 +1000,18 @@ def _compact_markup(seq: Any, roots: List[_XmlNode], elements: List[_XmlNode],
             tag = kids[i].name
             if j - i > 2 * keep and not _is_inline(tag, inline_aware):
                 first, last = kids[i + keep], kids[j - keep - 1]
-                edits.append((first.open_start, last.close_end, None))
-                edits.append((first.open_start, first.open_start,
-                              _elision_marker(seq, j - i - 2 * keep, tag)))
-                elided += sum(k.size for k in kids[i + keep:j - keep])
-                runs += 1
-                tags[tag] += j - i - 2 * keep
+                if not (_in_cut(first.open_start)
+                        or _in_cut(last.close_end - 1)):
+                    insort(cuts_starts, first.open_start)
+                    insort(cuts_ends, last.close_end)
+                    edits.append((first.open_start, last.close_end, None))
+                    edits.append((first.open_start, first.open_start,
+                                  _elision_marker(seq, j - i - 2 * keep, tag)))
+                    elided += sum(k.size for k in kids[i + keep:j - keep])
+                    runs += 1
+                    tags[tag] += j - i - 2 * keep
+                # a run inside an outer cut is absorbed by it: no edits of
+                # its own, nothing tallied — the cut removes it wholesale
             i = j
     if not edits:
         return None
@@ -989,7 +1077,9 @@ def _xml_compact(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
             tag, count = next(iter(tags.items()))
             parts.append("{} <{}> element(s) elided".format(count, tag))
         else:
-            parts.append("{} sibling element(s) elided in {} run(s)".format(
+            # the count is whole nodes (descendants included), and "folded"
+            # because a run absorbed inside an outer cut is not counted
+            parts.append("{} element(s) elided in {} folded run(s)".format(
                 info["elided"], info["runs"]))
     if info["gaps"]:
         parts.append("whitespace between elements removed")
@@ -1053,18 +1143,21 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
     for delim in _CSV_DELIMS:
         if any(delim not in row for row in rows):
             continue
-        if len({row.count(delim) for row in rows}) == 1:
+        # quote-aware: a comma inside quotes is not a separator (a raw
+        # comma count would give the rows of a quoted table unequal counts)
+        splits = [_csv_split(row, delim) for row in rows]
+        if None in splits:
+            continue               # a quoted field spans lines: not this delimiter
+        counts = {len(s) for s in splits}
+        if len(counts) == 1 and counts != {1}:
             break
     else:
         return text, ""
-    fields: List[List[_CsvField]] = []
-    for row in rows:
-        split = _csv_split(row, delim)
-        if split is None or max(len(f) for f, _ in split) > _CSV_MAX_FIELD:
-            return text, ""
-        fields.append(split)
+    fields = splits                # the quote-aware split is already done
     ncols = len(fields[0])
     if ncols < 2 or any(len(f) != ncols for f in fields):
+        return text, ""
+    if any(max(len(f) for f, _ in split) > _CSV_MAX_FIELD for split in fields):
         return text, ""
     try:
         values = list(csv.reader(rows, delimiter=delim))
@@ -1072,7 +1165,18 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
         return text, ""
     if len(values) != len(rows) or any(len(v) != ncols for v in values):
         return text, ""
-    empty = [all(not v[c].strip() for v in values) for c in range(ncols)]
+    # a column is droppable when every cell below the first row is empty:
+    # fully empty columns, and header-only leftovers of pretty-printed
+    # tables. What was dropped is said in the note, so nothing is silent.
+    dropped_labels: List[str] = []
+    empty = []
+    for c in range(ncols):
+        if all(not values[r][c].strip() for r in range(1, len(values))):
+            empty.append(True)
+            if values[0][c].strip():
+                dropped_labels.append(values[0][c].strip()[:24])
+        else:
+            empty.append(False)
     if all(empty):
         return text, ""
     trim = [_csv_column_padded([f[c] for f in fields]) for c in range(ncols)]
@@ -1100,7 +1204,12 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
         return text, ""
     done = []
     if len(keep) < ncols:
-        done.append("{} all-empty column(s) dropped".format(ncols - len(keep)))
+        done.append("{} column(s) dropped".format(ncols - len(keep)))
+        if dropped_labels:
+            shown = ", ".join(dropped_labels[:3])
+            if len(dropped_labels) > 3:
+                shown += ", …"
+            done.append("({})".format(shown))
     if any(trim):
         done.append("padding trimmed in {} column(s)".format(sum(trim)))
     return out, "{} table trimmed ({})".format(
@@ -1110,9 +1219,10 @@ def _csv_trim(text: str, ctx: Dict[str, Any]) -> Tuple[str, str]:
 def _csv_column_padded(cells: List[_CsvField]) -> bool:
     """Do the unquoted, non-empty cells of one column line up — equal total
     width, or flush-left with ragged ends — with contents of different
-    lengths? That is alignment padding. Uniform spacing (one space after
-    every comma) and cells that merely happen to be as long as each other
-    are not, and are kept."""
+    lengths? That is alignment padding (right-aligned tables pad to equal
+    width, so the equal-width rule catches them too). A uniform leading
+    space of uneven widths is the "one space after the comma" style — prose
+    has it — so it is kept as well."""
     live = [raw for raw, quoted in cells
             if not quoted and raw.strip(_CSV_PAD)]
     if len(live) < 2:
@@ -1442,11 +1552,20 @@ _PATH_FOLD_MIN_LINES = 4
 # Written to backtrack linearly: what precedes the separator cannot contain
 # one, so there is a single way to reach it (a pattern like "a/a/a/…" must
 # not cost quadratic time).
-_PATH_CHARS = "[^\\s\"'<>|`\\[\\](){},;=/\\]"   # before the first separator
-_PATH_REST = "[^\\s\"'<>|`\\[\\](){},;=]"
+# The punctuation a file path never carries, as a literal — the classes
+# below are built with re.escape so they always close cleanly, and they also
+# exclude the separators themselves, so each segment ends at exactly one
+# separator (which is what makes the pattern backtrack linearly).
+_PATH_BAD_PUNCT = '][(){}<>"\'`|,;=:'
+_PATH_CHARS = "[^" + re.escape(_PATH_BAD_PUNCT) + r"\s/\\]"
+_PATH_REST = "[^" + re.escape(_PATH_BAD_PUNCT) + r"\s/]"
 _PATH_LINE_RE = re.compile(
     r"^(?P<lead>[ \t]*(?:-{1,2}>[ \t]*)?)"                  # indentation, "--> "
-    r"(?P<path>" + _PATH_CHARS + "*[/\\]" + _PATH_REST + "*"
+    # a path is separator-separated segments (a leading separator = a
+    # segment with nothing before it); what precedes a separator cannot
+    # contain one, so each segment has one way to match and the whole
+    # thing backtracks linearly
+    r"(?P<path>(?:" + _PATH_CHARS + r"*[\\/])+" + _PATH_CHARS + r"*"
     r"|[A-Za-z]:\\(?:" + _PATH_REST + "| (?! ))*?)"
     r"(?::(?P<line>\d{1,7})(?::(?P<col>\d{1,6}))?"          # :line[:col]
     r"|\((?P<line2>\d{1,7})(?:,(?P<col2>\d{1,6}))?\))"      # (line,col)
@@ -1614,8 +1733,10 @@ _SHAPE_QUOTED_RE = re.compile(r"'(?:[^']|'')*'")              # SQL string liter
 def _is_sql(shape: str) -> bool:
     """Does the line read as an SQL statement? "select … from" is two word
     lookups on purpose: a pattern spanning from one to the other would
-    backtrack once per "select" on a line full of them."""
-    return ("select" in shape and "from" in shape) \
+    backtrack once per "select" on a line full of them. Case-insensitive:
+    log lines shout their SQL."""
+    low = shape.lower()
+    return ("select" in low and "from" in low) \
         or _SHAPE_SQL_RE.search(shape) is not None
 _SHAPE_GATE_RE = re.compile(
     r"(?i)^\s*\[?(?:\d{4}-\d{2}-\d{2}[T ]|\d{2}:\d{2}:\d{2}"  # a timestamp first
@@ -1684,6 +1805,19 @@ def _fold_shape_runs(lines: List[str], shapes: List[_Shape]
     return out, out_shapes, saved, folded, runs
 
 
+def _block_period_is_minimal(shapes: List[_Shape], i: int, p: int) -> bool:
+    """True when *p* is the smallest period of the p shapes starting at i.
+    A constant sequence (period 1) also repeats at any larger p, and a
+    pattern that repeats inside itself (AABB… at p = 4) at p = 2 — such a
+    candidate is really a run (left to the run folder and its gate) or a
+    finer block, never folded at this p."""
+    unit = shapes[i:i + p]
+    for q in range(1, p):
+        if p % q == 0 and unit[:q] * (p // q) == unit:
+            return False
+    return True
+
+
 def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
                        ) -> Tuple[List[str], int, int, int]:
     """A block of p >= 2 lines followed by the same shapes again -> first
@@ -1715,7 +1849,8 @@ def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
                     budget -= p
                     reps += 1
             budget -= 1
-            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN:
+            if reps >= 2 and (reps - 1) * p >= _SHAPE_BLOCK_SAVED_MIN \
+                    and _block_period_is_minimal(shapes, i, p):
                 hit = (p, reps)
                 break
             j = nxt[j]
@@ -1727,15 +1862,18 @@ def _fold_shape_blocks(lines: List[str], shapes: List[_Shape]
         end = i + p * reps
         marker = _marker("similar", "x{} (lines {}-{}: {}-line block, only "
                          "literals differ)".format(reps, i + 1, end, p))
-        block = sum(len(ln) + 1 for ln in lines[i:i + p])
         removed = sum(len(ln) + 1 for ln in lines[i + p:end])
         gain = removed - len(marker) - 1
-        out.extend(lines[i:i + p])
         if _SHAPE_GAIN * gain >= removed:
+            out.extend(lines[i:i + p])
             out.append(marker)
             saved += gain
             folded += end - i - p
             folds += 1
+        else:
+            # the marker would cost too much: keep the whole run — dropping
+            # the later copies without it would be silent data loss
+            out.extend(lines[i:end])
         i = end
     return out, saved, folded, folds
 
@@ -1922,6 +2060,8 @@ def _sniff_jsonish(text: str) -> bool:
             return True
         except ValueError:
             pass
+        except RecursionError:
+            pass  # absurdly deep nesting: not JSON we can shrink
     nonblank = [ln for ln in text.split("\n") if ln.strip()]
     if len(nonblank) < 3:
         return False
@@ -2082,29 +2222,46 @@ def _run_pipeline(text: str, profile: str, budget: Optional[int],
     return result, entries
 
 
+def _token_budget_plan(text: str, token_budget: int, profile: str = "auto",
+                       keep_empty: bool = False
+                       ) -> Tuple[str, Optional[int], CompressResult]:
+    """The pass whose result compress_to_token_budget returns: the plain
+    pass with *profile* when it already fits the token estimate, else the
+    tight-profile pass at the scale that fit (or the last one tried).
+    ``why`` replays the same plan, so its per-strategy numbers match
+    ``shrink``'s whenever a token budget is configured. Returns (profile,
+    character budget or None, result); the caller validates token_budget.
+    """
+    res = compress(text, profile=profile, keep_empty=keep_empty)
+    if res.est_tokens_out <= token_budget:
+        return profile, None, res
+    density = len(text) / max(res.est_tokens_in, 1)  # chars per token
+    attempt = res
+    for scale in (1.0, 0.7, 0.45):
+        char_budget = max(64, int(token_budget * density * scale))
+        attempt = compress(text, budget=char_budget, profile="tight",
+                           keep_empty=keep_empty)
+        if attempt.est_tokens_out <= token_budget:
+            return "tight", char_budget, attempt
+    return "tight", char_budget, attempt
+
+
 def compress_to_token_budget(text: str, token_budget: int,
-                             profile: str = "auto") -> CompressResult:
+                             profile: str = "auto",
+                             keep_empty: bool = False) -> CompressResult:
     """Compress *text* until its estimated token count fits *token_budget*.
 
     Deterministic escalation: first a plain compress with the chosen
     profile; if still over, tight-profile passes with shrinking character
     budgets derived from the observed chars-per-token density. Best effort
-    is returned honestly (check est_tokens_out).
+    is returned honestly (check est_tokens_out). keep_empty is honored on
+    every pass. The escalation parameters are decided by _token_budget_plan
+    — the same plan ``ctxtrim why`` replays, so an explanation always
+    describes what this function produced.
     """
     if token_budget <= 0:
         raise ValueError("token_budget must be a positive int")
-    res = compress(text, profile=profile)
-    if res.est_tokens_out <= token_budget:
-        return res
-    density = len(text) / max(res.est_tokens_in, 1)  # chars per token
-    best = res
-    for scale in (1.0, 0.7, 0.45):
-        char_budget = max(64, int(token_budget * density * scale))
-        attempt = compress(text, budget=char_budget, profile="tight")
-        best = attempt
-        if attempt.est_tokens_out <= token_budget:
-            break
-    return best
+    return _token_budget_plan(text, token_budget, profile, keep_empty)[2]
 
 
 def compress_stream(lines: Iterable[str],

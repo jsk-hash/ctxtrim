@@ -35,7 +35,7 @@ it cannot decode becomes U+FFFD, so the Chinese text turns into mojibake:
 $ ctxtrim shrink gbk.log --quiet | python -c "import sys; t=sys.stdin.buffer.read().decode('utf-8'); print(len(t), 'characters,', t.count(chr(0xfffd)), 'of them U+FFFD')"
 ```
 ```text
-136 characters, 64 of them U+FFFD
+129 characters, 64 of them U+FFFD
 ```
 
 Exit code: **0** — nothing crashed, but more than half of the text is gone:
@@ -103,9 +103,13 @@ $ ctxtrim shrink gbk.log --encoding gbk -o utf8.log > /dev/null
 ```text
 ctxtrim: decoded as gbk — written back as UTF-8
 ctxtrim: wrote -> utf8.log
+---
+ctxtrim: 97 -> 97 chars (0.0% saved, ~55 -> 55 tokens, 0 strategies) | steps: 
 ```
 
-Exit code: **0**
+Exit code: **0** — nothing triggered for this log, so the ratio is exactly
+0.0; the `\r` of the CRLF endings counts toward `original_chars` in reports,
+on the same scale as `final_chars`.
 
 Same text, now UTF-8, and still CRLF:
 
@@ -160,10 +164,24 @@ b'a\r\nb\r\n'
 
 Exit code: **0**
 
-Do not use a shell redirect for that. stdout is a text stream, and on
-Windows it translates `\n` into `\r\n`, so `ctxtrim shrink crlf.txt > out.txt`
-turns every `\r\n` into `\r\r\n`. `-o` and `--in-place` are byte-exact on
-every platform.
+Since 0.6.0 stdout is byte-exact too, not just files: CRLF passes a pipe or
+a redirect unchanged, LF stays LF, and no trailing newline is appended.
+Check the redirect with a hex eye:
+
+```bash
+$ ctxtrim shrink crlf.txt --quiet > redirected.txt
+$ python -c "print(open('redirected.txt','rb').read())"
+```
+```text
+b'a\r\nb\r\n'
+```
+
+Exit code: **0** — in 0.5.x this same redirect produced `b'a\r\r\nb\r\r\n'`
+on Windows, because stdout was a translating text stream. `-o` and
+`--in-place` were byte-exact before and still are. One redirect still lies:
+PowerShell's own `>` / `Out-File` decode the bytes and re-encode them
+(UTF-16 by default) — see [docs/powershell.md](../powershell.md) for the
+PowerShell-specific cases.
 
 ## Step 7 — the same in PowerShell
 

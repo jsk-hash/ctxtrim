@@ -1,0 +1,12 @@
+{"ts": "2026-03-01T08:00:01Z", "level": "info", "span": "4f8a2b1c9d3e5f607a8b9c0d1e2f3a4b", "msg": "span started", "i": 0}
+{"ts": "2026-03-01T08:00:01Z", "level": "info", "span": "4f8a2b1c9d3e5f607a8b9c0d1e2f3a4b", "msg": "span started", "i": 1}
+{"ts": "2026-03-01T08:00:02Z", "level": "info", "span": "4f8a2b1c9d3e5f607a8b9c0d1e2f3a4b", "msg": "span started", "i": 2}
+{"ts": "2026-03-01T08:00:03Z", "level": "warn", "span": "aa11bb22cc33dd44ee55ff6677889900", "msg": "slow query", "ms": 950, "i": 3}
+{"ts": "2026-03-01T08:00:04Z", "level": "warn", "span": "aa11bb22cc33dd44ee55ff6677889900", "msg": "slow query", "ms": 1200, "i": 4}
+{"ts": "2026-03-01T08:00:05Z", "level": "error", "span": "aa11bb22cc33dd44ee55ff6677889900", "msg": "query failed", "err": "timeout", "i": 5}
+{"ts": "2026-03-01T08:00:06Z", "level": "info", "span": "b1b2b3b4b5b6b7b8b9babbbcbdbebfb0", "msg": "span started", "i": 6}
+{"ts": "2026-03-01T08:00:07Z", "level": "info", "span": "b1b2b3b4b5b6b7b8b9babbbcbdbebfb0", "msg": "span ended", "i": 7}
+{"ts": "2026-03-01T08:00:08Z", "level": "debug", "span": "c0c1c2c3c4c5c6c7c8c9cacbcccdcec0", "msg": "cache hit", "key": "user:42:profile", "i": 8}
+{"ts": "2026-03-01T08:00:09Z", "level": "debug", "span": "c0c1c2c3c4c5c6c7c8c9cacbcccdcec0", "msg": "cache hit", "key": "user:42:profile", "i": 9}
+{"ts": "2026-03-01T08:00:10Z", "level": "info", "span": "d0d1d2d3d4d5d6d7d8d9dadbdcddd0", "msg": "flush", "items": 128, "i": 10}
+{"ts": "2026-03-01T08:00:11Z", "level": "info", "note": null, "span": "d0d1d2d3d4d5d6d7d8d9dadbdcddd0", "msg": "flush", "items": 0, "i": 11}

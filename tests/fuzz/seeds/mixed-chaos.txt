@@ -1,0 +1,13 @@
+[ctxtrim elided 5000 chars (head/tail kept)]
+2026-03-01 08:00:01 INFO start
+\x1b[32mok\x1b[0m build step
+{"partial": [1, 2,
+data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEUlEQVR4nGP8z8DwnwEEDIID5R5y6AAAAABJRU5ErkJggg==
+AWS_SECRET_ACCESS_KEY = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+‏ direction override ‮ text
+<root><item>a</item><item>a</item><item>a</item></root>
+NULL LFI vertical tab
+{"deep": {"a": {"b": {"c": [1, [2, [3, {"d": null}]]]}}}}
+[ctxtrim blob 4096 chars sha256=0123456789abcdef]
+CRLF line
+and a very long single line without any structure at all just words padding padding padding to exceed no threshold in particular but exercising the no-op path of every strategy in the pipeline

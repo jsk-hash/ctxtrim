@@ -82,7 +82,18 @@ $ ctxtrim split --names build,db --need build.log --need db.json --total 600 --j
 Exit code: **0**
 
 Names and `--need` files are paired in order — give exactly one file per
-name.
+name. More names than files is refused instead of guessing (exit 3, and the
+extra names are pointed at):
+
+```bash
+$ ctxtrim split --names build,db,extra --need build.log --need db.json --total 600
+```
+```text
+error: --names lists 3 name(s) but only 2 --need file(s) were given; extra name(s): extra — add one --need per name, or remove them
+```
+
+Exit code: **3** — fewer names than files keeps the 0.5.x pairing behavior
+(extras are ignored).
 
 ## Step 3 — shrink each output to its budget
 
@@ -129,4 +140,4 @@ Exit code: **3**
 | code | meaning |
 |---|---|
 | 0 | budgets printed |
-| 3 | a `--need` file cannot be read, or `--names` is empty |
+| 3 | a `--need` file cannot be read, `--names` is empty, or more `--names` than `--need` files |

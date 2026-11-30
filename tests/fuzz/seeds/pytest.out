@@ -1,0 +1,23 @@
+============================= test session starts ==============================
+platform win32 -- Python 3.11.9, pytest-8.0.0, pluggy-1.4.0
+rootdir: /home/ci/work
+collected 64 items
+
+tests/test_app.py ............
+tests/test_cache.py ............
+tests/test_cache.py::test_ttl PASSED
+tests/test_cache.py::test_evict PASSED
+tests/test_db.py ............
+tests/test_http.py F..
+tests/test_http.py::test_retry PASSED
+tests/test_http.py::test_retry PASSED
+tests/test_http.py::test_retry PASSED
+tests/test_http.py::test_backoff FAILED
+tests/test_queue.py ............
+tests/test_queue.py::test_drain PASSED
+tests/test_worker.py ............
+
+================================== FAILURES ===================================
+________________________________ test_backoff _________________________________
+assert 5 == 3
+=========================== 1 failed, 63 passed in 2.41s ======================

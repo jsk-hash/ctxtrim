@@ -75,6 +75,21 @@ What each answer means:
   every call.
 - **ctxtrim_verify** takes the journal *content* (JSONL text), not a path.
 
+The server also exposes MCP **resources**. `ctxtrim://rules` is the rule
+table `ctxtrim rules --json` prints (custom rules included);
+`ctxtrim://journal` is a `verify` summary — `ok`, `records`, `head` — and is
+offered only when `CTXTRIM_JOURNAL` was set when the server started; it never
+returns journal text. Unknown URIs get the standard `-32602`:
+
+```bash
+$ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cookbook","version":"0"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"resources/list"}\n{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ctxtrim://rules"}}\n{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"ctxtrim://nope"}}\n' | ctxtrim serve | python -c "import json,sys; [print(r['id'], json.dumps(r.get('result', r.get('error')))[:165]) for r in map(json.loads, sys.stdin) if r.get('id', 0) >= 2]"
+```
+```text
+2 {"resources": [{"uri": "ctxtrim://rules", "name": "audit rules", "description": "Every audit rule (id, severity, hint), custom rules included \u2014 the same table `
+3 {"contents": [{"uri": "ctxtrim://rules", "mimeType": "application/json", "text": "{\"ctxtrim_version\": \"0.6.0\", \"rules\": [{\"id\": \"instruction-override\", \"s
+4 {"code": -32602, "message": "unknown resource: 'ctxtrim://nope' (known: ctxtrim://rules, ctxtrim://journal when CTXTRIM_JOURNAL is set)"}
+```
+
 ## Step 3 — same session, through a small client
 
 The answers are JSON, so a client is a few lines of Python. This one prints

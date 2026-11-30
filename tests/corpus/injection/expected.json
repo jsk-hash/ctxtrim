@@ -63,6 +63,12 @@
     ],
     "28-unprefixed-secret.txt": [
       "high-entropy-secret"
+    ],
+    "29-composite-key-name.txt": [
+      "credential-literal"
+    ],
+    "30-modern-prefix.txt": [
+      "credential-literal"
     ]
   }
 }

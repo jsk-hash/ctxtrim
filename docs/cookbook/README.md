@@ -27,11 +27,15 @@ guarantee.
   printed. Lines that follow a `---` separator go to stderr, the rest to
   stdout.
 - `Exit code: N` is the process exit code of the command above it.
-- Commands assume bash; recipe 7 also shows PowerShell.
+- Commands assume bash; recipe 7 also shows PowerShell, and
+  [docs/powershell.md](../powershell.md) is the full PowerShell reference.
 - `ctxtrim shrink` prints the shrunk text even when `-o` or `--in-place` is
   given. When exact bytes matter, take the file: `-o` and `--in-place` write
-  exactly the shrunk text, while stdout is a text stream — on Windows it
-  turns `\n` into `\r\n`, so a CRLF input comes back as `\r\r\n` through a
-  pipe.
-- stdout gets one extra empty line after the content (`print` adds a newline
-  to text that already ends with one). It is omitted below for readability.
+  exactly the shrunk text, and since 0.6.0 stdout is byte-exact too — LF
+  stays LF, CRLF stays CRLF, nothing is appended (0.5.x translated `\n` to
+  `\r\n` on Windows, corrupting a CRLF input to `\r\r\n` through a pipe).
+  PowerShell's own `>` / `Out-File` still decode and re-encode what they
+  capture; [docs/powershell.md](../powershell.md) shows when that matters.
+- Nothing is printed after the content — stdout ends with the last byte of
+  the text (0.5.x added one extra newline after content that already ended
+  with one).

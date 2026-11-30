@@ -170,11 +170,12 @@ $ ctxtrim shrink logs/ --ext log --max-mb 0.1 --journal batch.journal --quiet > 
 $ ctxtrim verify batch.journal --stats
 ```
 ```text
-journal OK: 2 record(s)
-kinds: shrink x2 | span: 2026-11-29T21:29:22Z .. 2026-11-29T21:29:22Z (seq 1-2)
+journal OK: 2 record(s) | head 2/9f1fc48bd82bae0d703702d9252d1e46c0487b651110e0b06da2f83d4af9c058
+kinds: shrink x2 | span: 2026-11-30T19:41:17Z .. 2026-11-30T19:41:17Z (seq 1-2)
 ```
 
-Exit code: **0** — the timestamps are those of the run.
+Exit code: **0** — the timestamps are those of the run, and the `head` is
+the chain tip you can pin with `verify --expect-head` (recipe 6).
 
 ## Step 7 — machine-readable report, and what the mode refuses
 

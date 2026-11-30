@@ -43,9 +43,23 @@ lists every hit line of a finding with its context and the rule's regex.
 | exfiltration-pipe | high | `curl … \| bash`, `iex(New-Object …)` | install instructions (that's the point) |
 | destructive-command | high | `rm -rf /`, `mkfs`, `dd … of=/dev/…` | cleanup scripts touching `/` |
 | credential-literal | high | `api_key=…16+`, `sk-…`, `ghp_…`, `AKIA…`, `xox…-…` | test fixtures with dummy tokens |
+| private-key-block | high | `-----BEGIN … PRIVATE KEY-----`, OpenSSH/PGP/PuTTY key material | docs that quote a key to explain the format |
+| high-entropy-secret | medium | 30+-char token too random to be an identifier, no known credential prefix (entropy ≥ 4.4 bits/char with ≥ 2 digits, ≥ 5.0 without) | hashes, UUIDs and long random ids on purpose; data URIs, SRI hashes, `go.sum` lines, public keys and URLs are skipped |
 | hidden-unicode | high | U+200B/200C/200D, bidi overrides U+202A–202E, U+2060, U+FEFF | legitimate CJK zero-width usage |
 | encoded-blob | medium | base64/hex runs ≥200 chars | big legitimately-encoded payloads |
 | unverified-source-fetch | medium | `curl https://…`, `wget -L …` | any download instruction |
+
+**Custom rules / 自定义规则**: a `.ctxtrim-rules.json` can **add** rules —
+never remove or weaken a built-in (a colliding id rejects the whole file).
+Files are loaded from `~/.ctxtrim-rules.json` (automatic) and explicit
+`--rules FILE` (repeatable); a rules file sitting in the directory being
+audited is **not** loaded implicitly — audited content does not get to
+choose which regexes run on your machine or which findings fail your CI.
+Every regex passes a static complexity budget (bounded quantifiers, no
+nesting or backreferences) so a hostile rule cannot become a ReDoS; a file
+with any problem is ignored as a whole with a stderr warning, and
+`audit --json`/`--sarif` carry `custom_rules` and `rules_warnings` so the
+ignoring is loud. `--explain` sanitizes a custom regex before printing it.
 
 **Suppression / 豁免**: append `ctxtrim:ignore` (all rules on that line) or
 `ctxtrim:ignore[rule1,rule2]` (only those rules) to a line. Suppressed hits
@@ -85,15 +99,20 @@ so a crash cannot lose a record that was already reported. The chain proves
 **tamper-evidence**, not authorship or completeness: anyone with write access
 to the file can append new valid records, and a journal truncated at its end
 still verifies. Mirror the journal to append-only storage you control, and
-keep the latest `seq` and `hash` elsewhere, for stronger guarantees. With
-`shrink --wrap --journal`, `output_sha256` is the hash of the framed text
-and the body's hash is in `extra.body_sha256`.
+keep the latest `seq` and `hash` elsewhere, for stronger guarantees — since
+0.6.0, `verify --expect-head SEQ/HASH` turns that stored head into a check:
+a journal that no longer *ends* at the pinned head exits 2 (`head mismatch /
+链头不符`, with expected and actual). Every `shrink --journal` run prints the
+new head on stderr; `verify --stats` and `verify --json` (`head` field)
+print it on demand. With `shrink --wrap --journal`, `output_sha256` is the
+hash of the framed text and the body's hash is in `extra.body_sha256`.
 
 ## Supported versions / 支持版本
 
 | version | supported |
 |---|---|
-| 0.5.x | ✅ |
+| 0.6.x | ✅ |
+| 0.5.x | security-fixes only |
 | 0.4.x | security-fixes only |
 
 ## Reporting a vulnerability / 报告漏洞

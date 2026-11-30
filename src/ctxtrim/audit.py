@@ -72,11 +72,14 @@ class Finding:
 # character mix is too random to be an identifier.
 #
 # Measured on tests/corpus/secrets (synthetic samples, fixed seed): 0 false
-# positives on 262 benign lines, 8 misses on 120 secret samples — every miss
-# is a token of at most 32 random characters, a digit-less one, or a secret
-# inside a URL path. Shapes the rule does not even try to judge (hex, UUIDs,
-# base32, anything under 23 characters, runs of 200+ characters) are listed
-# in secrets_below_threshold.txt.
+# positives on 262 benign lines, 5 misses on 120 secret samples — the misses
+# are a digit-less 40-char value, tokens of at most 32 random characters
+# (glpat-, sk_live_, Twilio), or a secret inside a URL path. The composite
+# key names and the sk-ant-/sk-proj-/sk_live_ prefixes are caught by
+# credential-literal since Batch 5's round three (tools/secret_eval.py
+# prints the numbers the corpus test pins). Shapes the rule does not even
+# try to judge (hex, UUIDs, base32, anything under 23 characters, runs of
+# 200+ characters) are listed in secrets_below_threshold.txt.
 #
 # * The verdict uses exact integer arithmetic, so it is the same on every
 #   platform (no float rounding at the threshold). With c_i the count of each
@@ -242,8 +245,24 @@ _RULES: List[Rule] = [
      "Destructive system command present."),
     ("credential-literal", "high",
      re.compile(r"(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[:=]\s*"
-                r"[\"']?[A-Za-z0-9_\-]{16,}\b|"
-                r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+                r"[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
+                # composite names that end in a secret word, whatever the
+                # prefix: CLIENT_SECRET, DB_PASSWORD, STRIPE_SECRET_KEY
+                r"\b[a-z0-9]+(?:[_-][a-z0-9]+)*[_-]"
+                r"(?:secret|passwd|password|credential)s?\b\s*[:=]\s*"
+                r"[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
+                # *_KEY / *_TOKEN names carry a secret-ish word inside them:
+                # AWS_SECRET_ACCESS_KEY, OPENAI_API_KEY, SESSION_TOKEN.
+                # next_token / page_token have none and stay unflagged
+                r"\b(?=[a-z0-9_]*(?:secret|passwd|password|credential|"
+                r"api[_-]?key|access|auth|session|refresh|private|signing|login)"
+                r"[a-z0-9_]*[_-])[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:key|token)\b"
+                r"\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/]{16,}\b|"
+                # well-known token shapes, including the modern prefixes the
+                # generic sk- pattern cannot span (their bodies carry - and _)
+                r"\b(?:sk-[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{20,}|"
+                r"sk-proj-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
+                r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
                 r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})"),
      "Looks like a live credential — do not let it into an LLM context or logs."),
     ("hidden-unicode", "high",
@@ -1138,13 +1157,23 @@ def load_rules(files: Sequence[str] = (), home: Optional[str] = None) -> Ruleset
 
 # ---------------------------------------------------------------- redaction
 
-# capture-shaped credential patterns: group 1 = value to replace
+# capture-shaped credential patterns: group 1 = key name, group 2 = the
+# separator, group 3 = the value to replace. The key-name alternatives mirror
+# the credential-literal rule (plain names, composite names ending in a
+# secret word, and *_KEY / *_TOKEN names with a secret-ish word inside).
 _REDACT_RULES: List[Tuple[Pattern[str], bool]] = [
-    # key: value / key = value shapes (bool: strip surrounding quotes too)
-    (re.compile(r"(?i)\b(api[_-]?key|secret|token|passwd|password)\b(\s*[:=]\s*)"
-                r"(\"[^\"]{8,}\"|'[^']{8,}'|[A-Za-z0-9_\-]{16,})"), True),
+    (re.compile(r"(?i)\b("
+                r"api[_-]?key|secret|token|passwd|password"
+                r"|[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:secret|passwd|password|credential)s?"
+                r"|(?=[a-z0-9_]*(?:secret|passwd|password|credential|api[_-]?key|access|auth|"
+                r"session|refresh|private|signing|login)[a-z0-9_]*[_-])"
+                r"[a-z0-9]+(?:[_-][a-z0-9]+)*[_-](?:key|token)"
+                r")\b(\s*[:=]\s*)"
+                r"(\"[^\"]{8,}\"|'[^']{8,}'|[A-Za-z0-9_\-+/]{16,})"), True),
     # well-known token shapes
-    (re.compile(r"\b(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|"
+    (re.compile(r"\b(sk-[A-Za-z0-9]{16,}|sk-ant-[A-Za-z0-9_-]{20,}|"
+                r"sk-proj-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
+                r"ghp_[A-Za-z0-9]{20,}|"
                 r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
                 r"xox[baprs]-[A-Za-z0-9-]{10,})"), False),
 ]

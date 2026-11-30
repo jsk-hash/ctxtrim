@@ -32,8 +32,11 @@ $ ctxtrim why build.log
 ctxtrim why: build.log | pipeline replay of profile balanced (auto resolved) (numbers match shrink) | 426 chars
   ansi_strip       [text] HIT   426 -> 345             safe/balanced/tight
                    stripped 18 ANSI escape sequence(s)
+  image_meta       [text] miss                         safe/balanced/tight
   blob_placeholder [text] miss                         safe/balanced/tight
   json_compact     [text] miss                         safe/balanced/tight
+  xml_compact      [text] miss                         balanced/tight
+  csv_trim         [text] miss                         balanced/tight
   url_trim         [text] miss                         balanced/tight
   log_dedupe       [line] HIT   345 -> 232             safe/balanced/tight
                    collapsed 5 duplicated line(s)
@@ -42,19 +45,24 @@ ctxtrim why: build.log | pipeline replay of profile balanced (auto resolved) (nu
   stack_collapse   [line] miss                         balanced/tight
   test_collapse    [line] miss                         balanced/tight
   diff_collapse    [line] miss                         balanced/tight
+  path_fold        [line] miss                         balanced/tight
+  hexdump_fold     [line] miss                         balanced/tight
+  shape_dedupe     [line] miss                         balanced/tight
 ```
 
 Exit code: **0**
 
 One line per strategy of the profile, in pipeline order. `HIT` means it
 changed the text; the note under it says how. The last column lists the
-profiles the strategy belongs to.
+profiles the strategy belongs to. The profile grew in 0.6.0: `image_meta`,
+`xml_compact`, `csv_trim`, `path_fold`, `hexdump_fold` and `shape_dedupe`
+are new — none of them triggers on this log.
 
 `why` replays the real pipeline — each strategy acts on what the previous one
 left — so its numbers are exactly those `shrink --json` reports:
 
 ```bash
-$ ctxtrim why build.log --json --quiet | python -c "import json,sys; [print(e['strategy'], e['before'], e['after']) for e in json.load(sys.stdin)['strategies'] if e['triggered']]"
+$ ctxtrim why build.log --json | python -c "import json,sys; [print(e['strategy'], e['before'], e['after']) for e in json.load(sys.stdin)['strategies'] if e['triggered']]"
 $ ctxtrim shrink build.log --json --quiet | python -c "import json,sys; [print(s['strategy'], s['before'], s['after']) for s in json.load(sys.stdin)['steps']]"
 ```
 ```text
@@ -76,6 +84,7 @@ $ ctxtrim why tool.json
 ```text
 ctxtrim why: tool.json | pipeline replay of profile safe (auto resolved) (numbers match shrink) | 87 chars
   ansi_strip       [text] miss                         safe/balanced/tight
+  image_meta       [text] miss                         safe/balanced/tight
   blob_placeholder [text] miss                         safe/balanced/tight
   json_compact     [text] HIT   87 -> 48               safe/balanced/tight
                    JSON compacted (empty fields dropped, arrays/values trimmed)
@@ -94,8 +103,11 @@ $ ctxtrim why build.log --profile tight --budget 120
 ctxtrim why: build.log | pipeline replay of profile tight (numbers match shrink) | 426 chars
   ansi_strip       [text] HIT   426 -> 345             safe/balanced/tight
                    stripped 18 ANSI escape sequence(s)
+  image_meta       [text] miss                         safe/balanced/tight
   blob_placeholder [text] miss                         safe/balanced/tight
   json_compact     [text] miss                         safe/balanced/tight
+  xml_compact      [text] miss                         balanced/tight
+  csv_trim         [text] miss                         balanced/tight
   url_trim         [text] miss                         balanced/tight
   log_dedupe       [line] HIT   345 -> 232             safe/balanced/tight
                    collapsed 5 duplicated line(s)
@@ -104,6 +116,9 @@ ctxtrim why: build.log | pipeline replay of profile tight (numbers match shrink)
   stack_collapse   [line] miss                         balanced/tight
   test_collapse    [line] miss                         balanced/tight
   diff_collapse    [line] miss                         balanced/tight
+  path_fold        [line] miss                         balanced/tight
+  hexdump_fold     [line] miss                         balanced/tight
+  shape_dedupe     [line] miss                         balanced/tight
   json_budget      [text] miss                         tight
   head_tail        [text] HIT   232 -> 101             tight
                    truncated to budget (232 -> 101)
@@ -123,8 +138,11 @@ $ ctxtrim why build.log --all
 ctxtrim why: build.log | all strategies, each judged independently against the original text (not pipeline numbers) | 426 chars
   ansi_strip       [text] HIT   426 -> 345             safe/balanced/tight
                    stripped 18 ANSI escape sequence(s)
+  image_meta       [text] miss                         safe/balanced/tight
   blob_placeholder [text] miss                         safe/balanced/tight
   json_compact     [text] miss                         safe/balanced/tight
+  xml_compact      [text] miss                         balanced/tight
+  csv_trim         [text] miss                         balanced/tight
   url_trim         [text] miss                         balanced/tight
   json_budget      [text] miss                         tight
   head_tail        [text] miss                         tight
@@ -135,25 +153,28 @@ ctxtrim why: build.log | all strategies, each judged independently against the o
   stack_collapse   [line] miss                         balanced/tight
   test_collapse    [line] miss                         balanced/tight
   diff_collapse    [line] miss                         balanced/tight
+  path_fold        [line] miss                         balanced/tight
+  hexdump_fold     [line] miss                         balanced/tight
+  shape_dedupe     [line] HIT   426 -> 291             balanced/tight
+                   folded 5 isomorphic line(s) in 1 run(s)
 ```
 
-Exit code: **0**
+Exit code: **0** — judged on its own, the new `shape_dedupe` also folds this
+log's six identical `INFO` lines (it normalizes literals first, so lines that
+merely look alike collapse too); in the real pipeline `log_dedupe` gets them
+first.
 
 ## Step 3 — turn one strategy off
 
 `--skip NAME[,NAME]` takes a strategy out of the pipeline, on `shrink` and on
-`why`. The legal names are the twelve strategies `why` lists:
+`why`. The legal names are the eighteen strategies `why` lists:
 
 ```bash
 $ ctxtrim shrink build.log --skip log_dedupe --quiet
 ```
 ```text
 [INFO] bundling 1024 modules
-[INFO] bundling 1024 modules
-[INFO] bundling 1024 modules
-[INFO] bundling 1024 modules
-[INFO] bundling 1024 modules
-[INFO] bundling 1024 modules
+[ctxtrim similar x6 (lines 1-6, only literals differ)]
 [WARN] slow import: left-pad (412ms)
 [ERROR] TS2307: cannot find module 'left-pad'
 [ERROR] TS2307: cannot find module 'left-pad'
@@ -161,7 +182,9 @@ npm ERR! code ELIFECYCLE
 npm ERR! errno 1
 ```
 
-Exit code: **0** — the colour codes are gone, the six repeats stay.
+Exit code: **0** — the colour codes are gone, and the six repeats survive as
+one line: with `log_dedupe` out of the way, the newer `shape_dedupe` folds
+them (in 0.5.x the repeats stayed as six raw lines).
 
 `why` shows a skipped strategy as `miss`; its JSON lists it under `skipped`:
 
@@ -172,8 +195,11 @@ $ ctxtrim why build.log --skip log_dedupe
 ctxtrim why: build.log | pipeline replay of profile balanced (auto resolved) (numbers match shrink) | 426 chars
   ansi_strip       [text] HIT   426 -> 345             safe/balanced/tight
                    stripped 18 ANSI escape sequence(s)
+  image_meta       [text] miss                         safe/balanced/tight
   blob_placeholder [text] miss                         safe/balanced/tight
   json_compact     [text] miss                         safe/balanced/tight
+  xml_compact      [text] miss                         balanced/tight
+  csv_trim         [text] miss                         balanced/tight
   url_trim         [text] miss                         balanced/tight
   log_dedupe       [line] miss                         safe/balanced/tight
   ws_normalize     [line] miss                         safe/balanced/tight
@@ -181,6 +207,10 @@ ctxtrim why: build.log | pipeline replay of profile balanced (auto resolved) (nu
   stack_collapse   [line] miss                         balanced/tight
   test_collapse    [line] miss                         balanced/tight
   diff_collapse    [line] miss                         balanced/tight
+  path_fold        [line] miss                         balanced/tight
+  hexdump_fold     [line] miss                         balanced/tight
+  shape_dedupe     [line] HIT   345 -> 255             balanced/tight
+                   folded 5 isomorphic line(s) in 1 run(s)
 ```
 
 Exit code: **0**
@@ -191,7 +221,7 @@ An unknown name is an error, and the message lists the legal ones:
 $ ctxtrim shrink build.log --skip nope
 ```
 ```text
-error: unknown strategy: nope (valid: ansi_strip, blob_placeholder, json_compact, url_trim, json_budget, head_tail, log_dedupe, ws_normalize, prefix_trim, stack_collapse, test_collapse, diff_collapse)
+error: unknown strategy: nope (valid: ansi_strip, image_meta, blob_placeholder, json_compact, xml_compact, csv_trim, url_trim, json_budget, head_tail, log_dedupe, ws_normalize, prefix_trim, stack_collapse, test_collapse, diff_collapse, path_fold, hexdump_fold, shape_dedupe)
 ```
 
 Exit code: **3**

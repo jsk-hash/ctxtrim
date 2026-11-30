@@ -3,6 +3,164 @@
 All notable changes are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: SemVer.
 
+## [0.6.0] - 2026-12-01
+
+Structure-aware shrinking and auditable extensibility: six new strategies
+(log paths, hexdumps, XML/HTML, CSV, data-URI images, isomorphic log lines),
+custom audit rules with a ReDoS budget, secret detection that catches
+unprefixed high-entropy tokens, `verify --expect-head` against journals cut
+at the end, and a byte-exact stdout. The idempotency suite now proves that
+marker-bearing output is a pipeline fixed point. Four observable behavior
+changes, listed under Changed — read them before piping ctxtrim into
+byte-sensitive tooling. Ten step-by-step recipes with the real output of
+every command: [docs/cookbook/](docs/cookbook/README.md); a PowerShell
+reference is new: [docs/powershell.md](docs/powershell.md).
+
+### Changed
+- **stdout is byte-exact, and nothing is appended.** Content output ends
+  with the last byte of the shrunk text — no trailing newline is added when
+  the input (and result) had none. On Windows, piped and redirected stdout
+  writes LF as LF instead of translating `\n` to `\r\n`: a CRLF input now
+  comes back CRLF through a pipe (0.5.x produced `\r\r\n`), LF stays LF, and
+  `--wrap` frame lines follow the body's line endings. `-o`, `--in-place`
+  and file writes were byte-exact before and are unchanged.
+- **CRLF is counted on the same scale as the output.** `original_chars`,
+  `final_chars`, token estimates and per-step trail numbers all include the
+  `\r` of CRLF endings, so an input whose content never triggers any
+  strategy reports a ratio of exactly 0.0 (0.5.x counted the `\r` only on
+  the output side, reporting phantom savings).
+- **An auto-detected stdin pipe that carries no bytes is an input error
+  (exit 3).** `some-cmd | ctxtrim shrink` — no path given, stdin
+  auto-detected — where the command produced nothing used to shrink an
+  empty input and report success; it now exits 3 with the stdin hint,
+  like a missing file. Explicit `-` or `--stdin` keeps accepting empty
+  input.
+- **`credential-literal` and `redact` see more key shapes.** Composite key
+  names ending in a secret word (`DB_PASSWORD=`, `CLIENT_SECRET=`),
+  `*_KEY`/`*_TOKEN` names qualified by secret/password/credential/api_key/
+  access/auth/session/refresh/private/signing/login (so `next_token` and
+  `page_token` stay clean), modern prefixes (`sk-ant-api03-`, `sk-proj-`,
+  `sk_live_`, `sk_test_`) and values containing `+/` now match. On the
+  synthetic evaluation corpus detection recall rises from 93.3% to 95.8%
+  (`tools/secret_eval.py`); the 12-file clean corpus gains zero new hits.
+
+### Added
+- Six strategies, in pipeline order: `image_meta` (data-URI images become a
+  format + dimensions + sha256 summary; png/jpeg/gif/webp sniffed from
+  magic bytes — a lying `data:image/png` label does not survive), `xml_compact`
+  (comments and inter-element whitespace out, >20 same-name siblings folded
+  to head-10+tail-10; by range excision, never re-serialization, with a
+  re-parse accounting check that refuses the result on any doubt), `csv_trim`
+  (drops all-empty columns — names recorded in the note — and alignment
+  padding; a `csv`-module round-trip guards every value), `path_fold` (long
+  common directory prefixes folded per line, filename and line numbers kept
+  so `file:line` references stay restorable), `hexdump_fold` (runs of
+  same-content rows with a constant offset step become a count marker with
+  the offset range), and `shape_dedupe` (numbers, units, hex, UUIDs and SQL
+  strings normalize to shapes; isomorphic lines and whole blocks fold behind
+  gating — timestamp/level/SQL plus a template-word floor — so prose and
+  numbered lists are safe).
+- Custom audit rules: `.ctxtrim-rules.json` adds rules, never removes or
+  weakens a built-in. Loaded from `~/.ctxtrim-rules.json` (automatic) and
+  explicit `--rules FILE`, repeatable; a file in the working directory is
+  opt-in by design — audited repos do not get to choose which regexes run on
+  your machine. Every rule passes a static complexity budget (at most one
+  unbounded quantifier per chain, bounded quantifier product ≤ 128, anchor
+  or failing-element requirements, no nesting/backreferences) tuned on 82
+  hostile shapes — the pathological ones are rejected with a hint, the
+  rest of the file is ignored with a stderr warning when anything is wrong.
+  `rules`, `--explain`, `--sarif`, `shrink --audit|--max-risk` and the MCP
+  `ctxtrim_audit` tool all honor custom rules, and `rules_warnings` keeps
+  the ignoring loud.
+- Two audit rules (12 → 14): `private-key-block` (high) for PEM/OpenSSH/PGP
+  and PuTTY `Private-Lines` key material, and `high-entropy-secret` (medium)
+  — a Shannon-entropy floor (≥ 4.4 bits/char with ≥ 2 digits, ≥ 5.0 without)
+  in integer arithmetic that catches unprefixed tokens, while skipping data
+  URIs, SRI hashes, `go.sum` `h1:` lines, public keys, IPFS CIDs, `pk_live_`,
+  URL/path segments, PEM body lines and 200+-char runs (those stay
+  `encoded-blob`'s).
+- `verify --expect-head SEQ/HASH`: pin the journal's chain head (printed by
+  `verify`, `verify --json`'s `head` field, and every `shrink --journal` run
+  on stderr). A journal that no longer ends at the pinned head — records
+  cut from the tail, or a different journal — exits 2 with expected and
+  actual, closing the "shortened journal still verifies" gap for anyone who
+  keeps the head elsewhere. Without the flag, behavior is unchanged.
+- Environment configuration: `CTXTRIM_PROFILE` and `CTXTRIM_BUDGET_TOKENS`,
+  at priority default < env < `~/.ctxtrim.json` < `./.ctxtrim.json` < CLI.
+  Empty means unset; invalid values warn and are ignored; conflicts with a
+  contradicting CLI flag still exit 3. `ctxtrim why` reads the same layer
+  and replays the same plan, so its explanation matches what `shrink` does
+  while the env is active.
+- `--progress`: a single stderr line per strategy (`[3/16] log_dedupe`,
+  carriage-refreshed) when stderr is a terminal; zero output through pipes,
+  `--json`, `--quiet` or on directory/stream modes, so determinism of the
+  output stream is untouched.
+- `--keep-empty`: keep JSON empty fields (for downstreams that depend on a
+  schema); on `shrink`, `why`, `compress_to_token_budget(keep_empty=)` and
+  MCP `ctxtrim_shrink`. Default behavior unchanged; mutually exclusive with
+  `--stream` (exit 3).
+- MCP resources: `resources/list` and `resources/read` serve
+  `ctxtrim://rules` (the rule table `ctxtrim rules --json` prints, custom
+  rules included) and `ctxtrim://journal` (a `verify` summary — ok, records,
+  head — only when `CTXTRIM_JOURNAL` was set at startup; never the journal
+  text itself). Unknown URIs answer the standard `-32602`.
+- Development tools: [tools/fuzz.py](tools/fuzz.py) (seeded, reproducible
+  fuzzing over 12 corpus families × 10 mutators; crashes land in
+  `tests/fuzz/crashes/` with a `.meta.json` traceback — its first smoke run
+  caught a real one), [tools/py_compat.py](tools/py_compat.py)
+  (discovers installed interpreters — `py -0p` first on Windows — and runs
+  a syntax and smoke check on each; missing versions are informational),
+  and [tools/secret_eval.py](tools/secret_eval.py) (reproducible
+  recall/false-positive numbers for the secret rules over synthetic,
+  fixed-seed corpora).
+- An idempotency suite pinning `f(f(x)) == f(x)` per strategy and per corpus
+  family, plus marker byte-stability across passes; 249 new tests (635
+  total).
+
+### Fixed
+- Deeply nested JSON input (thousands of levels) no longer crashes the
+  content sniffer with `RecursionError` — the sniff path now degrades to
+  pass-through exactly like the JSON strategies it feeds. Found by the fuzz
+  harness on its first smoke run.
+- `json_compact` recognizes its own markers. An elision marker
+  `{"ctxtrim_elided": N}` was re-folded on the next pass (its count shrank,
+  the report stopped being reproducible), and a string truncation marker
+  `[ctxtrim string +N chars sha256=…]` had its digest recomputed every pass
+  — never converging, and pointing at the wrong text from pass two onward.
+  Both are now pipeline fixed points: markers keep their bytes exactly from
+  the pass that wrote them. Content that merely looks like a marker (full
+  shape, parseable 16-hex digest, anchored at the value's end) is preserved
+  byte-for-byte rather than re-compressed — it forgoes one compression
+  chance instead of ever lying about the content.
+- `shape_dedupe` could drop lines silently: a block whose fold did not clear
+  the profit threshold was still skipped past, keeping the first copy and
+  discarding the rest without any marker. Unprofitable segments are now kept
+  whole.
+- `xml_compact` no longer changes rendered text: a space before the last of
+  several inline elements (`<b>a</b> <i>b</i> <b>c</b>`) survived, and an
+  HTML comment that ends differently for html.parser and for browsers
+  (`<!-- c -- > SECRET -->`) — where the browser hides what the shrink
+  would reveal — now makes the tool leave the whole document untouched.
+- Two MCP crashes: on a cp936 Windows codepage `ctxtrim serve` mis-decoded
+  stdin and `python -m ctxtrim.mcp_server` answered in GBK (both entries now
+  speak byte-layer UTF-8 with LF), and `ctxtrim_shrink` with `budget_tokens`
+  raised `NameError` in the installed package (a missing import that the
+  single-file build masked).
+- `split --names` with more names than `--need` files silently dropped the
+  extra names; it is now a usage error (exit 3) naming the extras. Fewer
+  names than files keeps the 0.5.x pairing.
+- Journal edge cases: a line that is JSON but not an object (say `5`)
+  crashed `verify` with a traceback instead of a verdict; a torn multi-byte
+  character at the truncation point crashed the decoder; and appending
+  after a record that lost its trailing newline glued two records into one
+  permanently broken line. All three now yield a clear verdict — and an
+  append closes the dangling line first, with a warning.
+- `ctxtrim … | head` closing the pipe early used to exit 3 and skip the
+  `-o`/journal writes; the remaining work now completes quietly and exits 0.
+- `audit --explain` sanitizes a custom rule's regex before printing it, so
+  an ESC control character in a rules file cannot manipulate the terminal.
+
+
 ## [0.5.0] - 2026-11-30
 
 Machine-readable, explainable, auditable — the "one line into your harness,

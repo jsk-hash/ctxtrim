@@ -19,8 +19,9 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
 from ctxtrim.cli import main as cli_main  # noqa: E402
-from ctxtrim.strategies import (PROFILES, compress, compress_stream,  # noqa: E402
-                                explain_strategies, resolve_profile)
+from ctxtrim.strategies import (PROFILES, STRATEGY_NAMES, compress,  # noqa: E402
+                                compress_stream, explain_strategies,
+                                resolve_profile)
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 ENV = dict(os.environ, PYTHONPATH=SRC)
@@ -103,10 +104,7 @@ class TestWhy(unittest.TestCase):
     def test_why_all_lists_every_strategy(self):
         code, out = run_main(["why", "--stdin", "--all"], LOG)
         self.assertEqual(code, 0)
-        for name in ("ansi_strip", "blob_placeholder", "json_compact",
-                     "url_trim", "json_budget", "head_tail", "log_dedupe",
-                     "ws_normalize", "prefix_trim", "stack_collapse",
-                     "test_collapse", "diff_collapse"):
+        for name in STRATEGY_NAMES:
             self.assertIn(name, out)
 
     def test_why_json_shape(self):
@@ -204,10 +202,9 @@ class TestDiff(unittest.TestCase):
 
 class TestSkip(unittest.TestCase):
     def test_full_skip_returns_input_verbatim_no_steps(self):
-        # the invariant under test is "skipping the profile's entire default
-        # pipeline returns the input verbatim" — derive the list from
-        # PROFILES so the test tracks the pipeline instead of a frozen copy
         text = LOG + "\nplain"
+        # every strategy of the profile, taken from PROFILES so a future
+        # strategy cannot silently fall out of the skip list again
         res = compress(text, profile="balanced",
                        skip=tuple(PROFILES["balanced"]))
         self.assertEqual(res.text, text)

@@ -19,14 +19,18 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import __version__
 from .audit import (SEVERITIES, Ruleset, all_hit_lines, audit, audit_detailed, load_rules, redact_detailed, risk_label, risk_score, rule_patterns, rules_table)
 from .budget import allocate_pairs
 from .config import load_config
 from .journal import Journal, stats as journal_stats, verify
-from .strategies import ANSI_RE, STRATEGY_NAMES, compress, compress_stream, compress_to_token_budget, estimate_tokens, explain_strategies, resolve_profile, sanitize_text, sniff_jsonish
+from .strategies import (ANSI_RE, PROFILES, STRATEGY_NAMES, compress,
+                         compress_stream, compress_to_token_budget,
+                         estimate_tokens, explain_strategies,
+                         resolve_profile, sanitize_text, sniff_jsonish,
+                         ProgressCallback, _token_budget_plan)
 
 _ORDER = {s: i for i, s in enumerate(SEVERITIES)}
 SUBCOMMANDS = ("shrink", "why", "audit", "redact", "verify", "rules",
@@ -278,12 +282,47 @@ def _maybe_write_output(args: argparse.Namespace, text: str, label: str) -> None
             print("ctxtrim: wrote -> {}".format(out_path), file=sys.stderr)
 
 
-def _shrink_one(text: str, args: argparse.Namespace) -> Any:
+def _shrink_one(text: str, args: argparse.Namespace,
+                progress: Optional[ProgressCallback] = None) -> Any:
     skip = getattr(args, "skip_names", None) or ()
+    keep_empty = getattr(args, "keep_empty", False)
     if getattr(args, "budget_tokens", None):
         return compress_to_token_budget(text, args.budget_tokens,
-                                        profile=args.profile)
-    return compress(text, budget=args.budget, profile=args.profile, skip=skip)
+                                        profile=args.profile,
+                                        keep_empty=keep_empty)
+    return compress(text, budget=args.budget, profile=args.profile, skip=skip,
+                    keep_empty=keep_empty, progress=progress)
+
+
+def _make_progress(args: argparse.Namespace
+                   ) -> Optional[Tuple[ProgressCallback, Callable[[], None]]]:
+    """--progress: per-strategy progress on stderr while the pipeline runs.
+    Only a real TTY gets it — a piped or redirected stderr would carry the
+    chatter into logs, and --json / --quiet must stay silent. The callback
+    sees only strategy names, so the compression result never changes.
+    Returns (report, finish), or None when progress is off."""
+    if not getattr(args, "progress", False) or getattr(args, "quiet", False) \
+            or getattr(args, "json", False):
+        return None
+    try:
+        if not sys.stderr.isatty():
+            return None
+    except (AttributeError, ValueError):   # replaced/closed stderr
+        return None
+    state = {"writes": 0}
+
+    def report(name: str, index: int, total: int) -> None:
+        state["writes"] += 1
+        # one stable line, overwritten in place; no timing, deterministic
+        sys.stderr.write("\rctxtrim: [{}/{}] {}".format(index + 1, total, name))
+        sys.stderr.flush()
+
+    def finish() -> None:
+        if state["writes"]:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    return report, finish
 
 
 def _parse_skip(raw: Optional[str]) -> Optional[List[str]]:
@@ -519,6 +558,12 @@ def _stream_preflight(args: argparse.Namespace) -> Optional[str]:
         return "--stream cannot be combined with --digest-only; drop --stream"
     if getattr(args, "wrap", None) is not None:
         return "--stream cannot be combined with --wrap; drop --stream"
+    if getattr(args, "progress", False):
+        return "--stream cannot be combined with --progress (chunks stream " \
+               "uncompressed sizes only); drop --progress"
+    if getattr(args, "keep_empty", False):
+        return "--stream cannot be combined with --keep-empty (the JSON " \
+               "strategies do not stream); drop --keep-empty"
     skip = _parse_skip(getattr(args, "skip", None))
     non_stream = [n for n in (skip or []) if n not in STREAM_STRATEGY_NAMES]
     if non_stream:
@@ -579,7 +624,8 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     if args.path and os.path.isdir(args.path):
         for flag, name in ((args.digest_only, "--digest-only"),
                            (args.diff, "--diff"),
-                           (args.wrap, "--wrap")):
+                           (args.wrap, "--wrap"),
+                           (args.progress, "--progress")):
             if flag is not None and flag is not False:
                 print("error: {} is single-file only; directory batching "
                       "does not support it".format(name), file=sys.stderr)
@@ -617,7 +663,10 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
             _print_digest_card(card)
         return 0
     if args.diff:
-        res = _shrink_one(text, args)
+        progress = _make_progress(args)
+        res = _shrink_one(text, args, progress=progress[0] if progress else None)
+        if progress:
+            progress[1]()
         _print_unified_diff(text, res.text)
         if not args.quiet:
             print("---", file=sys.stderr)
@@ -626,11 +675,14 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
                     "{}: {}->{} ({})".format(s.strategy, s.before, s.after, s.note)
                     for s in res.steps)), file=sys.stderr)
         return 0
+    progress = _make_progress(args)
     try:
-        res = _shrink_one(text, args)
+        res = _shrink_one(text, args, progress=progress[0] if progress else None)
     except ValueError as exc:
         print("error: {}".format(exc), file=sys.stderr)
         return 3
+    if progress:
+        progress[1]()
     # --wrap: frame the output as untrusted (labelled, with a digest of the
     # body). Default label = the input path (stdin: <stdin>). Honest limit:
     # it cannot stop a forged end marker inside the body itself — treat the
@@ -1055,18 +1107,27 @@ def _cmd_why(args: argparse.Namespace) -> int:
         return 3
     encoding = _encoding_arg(args)
     skip = _parse_skip(getattr(args, "skip", None)) or []
-    resolved = resolve_profile(text, args.budget)
+    # a configured token budget (env/config/flag) makes shrink escalate; the
+    # same plan decides what this replay runs, so the numbers still match
+    replay_profile, replay_budget = args.profile, args.budget
+    planned_tokens = getattr(args, "budget_tokens", None)
+    if planned_tokens and replay_budget is None:
+        replay_profile, replay_budget, _res = _token_budget_plan(
+            text, planned_tokens, replay_profile, keep_empty=args.keep_empty)
+    resolved = resolve_profile(text, replay_budget)
     # report the profile the pipeline actually replays (auto -> resolved)
-    effective = resolved if args.profile == "auto" else args.profile
+    effective = resolved if replay_profile == "auto" else replay_profile
     if args.all:
         mode = "independent"
-        entries = explain_strategies(text, profile="all", mode="independent")
+        entries = explain_strategies(text, profile="all", mode="independent",
+                                     keep_empty=args.keep_empty)
     else:
         mode = "pipeline"
         try:
-            entries = explain_strategies(text, profile=args.profile,
-                                         budget=args.budget, mode="pipeline",
-                                         skip=skip)
+            entries = explain_strategies(text, profile=replay_profile,
+                                         budget=replay_budget, mode="pipeline",
+                                         skip=skip,
+                                         keep_empty=args.keep_empty)
         except ValueError as exc:
             print("error: {}".format(exc), file=sys.stderr)
             return 3
@@ -1081,6 +1142,8 @@ def _cmd_why(args: argparse.Namespace) -> int:
             "est_tokens": estimate_tokens(text),
             "strategies": entries,
         }
+        if planned_tokens:
+            report["budget_tokens"] = planned_tokens
         if skip:
             report["skipped"] = list(skip)
         if encoding:
@@ -1093,7 +1156,8 @@ def _cmd_why(args: argparse.Namespace) -> int:
     else:
         scope = ("pipeline replay of profile {}{} (numbers match shrink)"
                  .format(effective,
-                         " (auto resolved)" if args.profile == "auto" else ""))
+                         " (auto resolved)" if replay_profile == "auto"
+                         else ""))
     print("ctxtrim why: {} | {} | {} chars".format(label, scope, len(text)))
     for e in entries:
         state = "HIT   {} -> {}".format(e["before"], e["after"]) \
@@ -1465,6 +1529,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--encoding", default=None, metavar="CODEC",
                     help="explicit opt-in input transcode, e.g. gbk, "
                          "shift_jis (default: UTF-8, byte-identical path)")
+    sp.add_argument("--keep-empty", action="store_true",
+                    help="keep JSON null/\"\"/[]/{} fields where they are "
+                         "(the default drops them) — for consumers that read "
+                         "the output against a fixed schema")
+    sp.add_argument("--progress", action="store_true",
+                    help="show per-strategy progress on stderr while "
+                         "shrinking (TTY only: silent on pipes, with "
+                         "--json, and under --quiet)")
     sp.add_argument("--quiet", action="store_true", help="no stderr commentary")
     sp.add_argument("--stats-only", action="store_true",
                     help="print only the summary line, not the content")
@@ -1525,12 +1597,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help="judge every strategy independently against the "
                          "original text (labelled; not pipeline numbers)")
     wp.add_argument("--profile", choices=["safe", "balanced", "tight", "auto"],
-                    default="auto",
-                    help="replay this profile's pipeline (default: auto)")
+                    default=None,
+                    help="replay this profile's pipeline (default: auto, "
+                         "or the CTXTRIM_PROFILE / config layer)")
     wp.add_argument("--budget", type=int, default=None, metavar="N",
                     help="replay the pipeline with this character budget")
+    wp.add_argument("--budget-tokens", type=int, default=None, metavar="N",
+                    help="replay the escalation a token budget produces "
+                         "(default: the CTXTRIM_BUDGET_TOKENS layer)")
     wp.add_argument("--skip", default=None, metavar="NAME[,NAME]",
                     help="skip strategies by name (same set as shrink --skip)")
+    wp.add_argument("--keep-empty", action="store_true",
+                    help="replay the pipeline the way shrink --keep-empty "
+                         "runs it")
     wp.add_argument("--json", action="store_true")
     wp.add_argument("--compact", action="store_true",
                     help="with --json: one-line output (json.loads-equal)")
@@ -1623,11 +1702,13 @@ def _apply_config(args: argparse.Namespace) -> None:
     """Fill unset CLI options from .ctxtrim.json (CLI always wins), then fall
     back to the built-in defaults."""
     cfg = load_config()
-    if args.cmd == "shrink":
+    if args.cmd in ("shrink", "why"):
         if args.profile is None and cfg.get("profile"):
             args.profile = cfg["profile"]
         if args.budget is None and cfg.get("budget"):
             args.budget = cfg["budget"]
+        if args.budget_tokens is None and cfg.get("budget_tokens"):
+            args.budget_tokens = cfg["budget_tokens"]
         if args.profile is None:
             args.profile = "auto"
         if args.profile not in ("safe", "balanced", "tight", "auto"):
@@ -1668,6 +1749,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2  # same code argparse used to exit with on missing subcommand
     _apply_config(args)
     try:
+        if args.cmd == "why":
+            if args.budget is not None and args.budget_tokens is not None:
+                print("error: --budget (chars) and --budget-tokens are "
+                      "mutually exclusive — pick one", file=sys.stderr)
+                return 3
         if args.cmd == "shrink":
             if args.in_place and args.out:
                 print("error: --in-place and -o/--out are mutually exclusive",

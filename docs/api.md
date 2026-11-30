@@ -4,7 +4,7 @@
 
 # ctxtrim API reference
 
-ctxtrim 0.5.0
+ctxtrim 0.6.0
 
 Every public module-level function, class (with its public methods,
 properties and fields) and constant is listed with the signature exactly
@@ -17,7 +17,7 @@ defines it.
 
 | Name | Kind | Import from | Defined in | Summary |
 |---|---|---|---|---|
-| `__version__` | constant | `ctxtrim` | `ctxtrim` | The release version, `0.5.0`. |
+| `__version__` | constant | `ctxtrim` | `ctxtrim` | The release version, `0.6.0`. |
 | [`all_hit_lines`](#ctxtrim.audit.all_hit_lines) | function | `ctxtrim.audit` | `ctxtrim.audit` | Every 1-based line number where *rule_id* matches — unlike Finding.lines (capped at 5), this… |
 | [`allocate`](#ctxtrim.budget.allocate) | function | `ctxtrim` | `ctxtrim.budget` | Return per-item character budgets that sum to <= total. |
 | [`allocate_pairs`](#ctxtrim.budget.allocate_pairs) | function | `ctxtrim` | `ctxtrim.budget` | Same as allocate() but keyed by item name (names must be unique). |

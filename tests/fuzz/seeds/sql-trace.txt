@@ -1,0 +1,8 @@
+2026-03-01 08:00:01.101 TRACE sql SELECT id, name FROM users WHERE id = 42 AND active = 1 -- 3ms
+2026-03-01 08:00:01.105 TRACE sql SELECT id, name FROM users WHERE id = 57 AND active = 1 -- 2ms
+2026-03-01 08:00:01.108 TRACE sql SELECT id, name FROM users WHERE id = 42 AND active = 1 -- 3ms
+2026-03-01 08:00:01.201 TRACE sql UPDATE orders SET status = 'shipped' WHERE id = 9012 -- 11ms
+2026-03-01 08:00:01.205 TRACE sql UPDATE orders SET status = 'shipped' WHERE id = 9013 -- 9ms
+2026-03-01 08:00:01.300 TRACE sql SELECT count(*) FROM events WHERE day = '2026-03-01' -- 84ms
+2026-03-01 08:00:01.401 TRACE sql INSERT INTO audits (actor, action) VALUES ('ci-bot', 'deploy') -- 6ms
+2026-03-01 08:00:01.402 TRACE sql SELECT id, name FROM users WHERE id = 99 AND active = 1 -- 2ms

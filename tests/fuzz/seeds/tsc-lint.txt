@@ -1,0 +1,10 @@
+/home/ci/work/src/components/forms/LoginForm.tsx(12,3): error TS2322: Type 'string' is not assignable to type 'number'
+/home/ci/work/src/components/forms/LoginForm.tsx(18,9): error TS2322: Type 'string' is not assignable to type 'number'
+/home/ci/work/src/components/forms/LoginForm.tsx(24,3): error TS2322: Type 'string' is not assignable to type 'number'
+/home/ci/work/src/components/forms/SignupForm.tsx(7,1): error TS2322: Type 'string' is not assignable to type 'number'
+/home/ci/work/src/components/forms/SignupForm.tsx(31,5): error TS2322: Type 'string' is not assignable to type 'number'
+/home/ci/work/src/components/forms/AddressForm.tsx(3,7): error TS7006: Parameter 'e' implicitly has an 'any' type
+/home/ci/work/src/components/forms/AddressForm.tsx(9,7): error TS7006: Parameter 'e' implicitly has an 'any' type
+/home/ci/work/src/utils/validate.ts(101,11): error TS2531: Object is possibly 'null'
+/home/ci/work/src/utils/format.ts(55,1): error TS7006: Parameter 'e' implicitly has an 'any' type
+build finished with 9 errors

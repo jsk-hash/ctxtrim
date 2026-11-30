@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "/home/ci/work/app/main.py", line 88, in run
+    dispatch(event)
+  File "/home/ci/work/app/router.py", line 41, in dispatch
+    handler(event)
+  File "/home/ci/work/app/handlers/upload.py", line 120, in handle_upload
+    store.put(key, stream)
+  File "/home/ci/work/app/store/s3.py", line 64, in put
+    client.upload_fileobj(stream, bucket, key)
+  File "/opt/pyenv/lib/python3.11/site-packages/boto3/s3/inject.py", line 61, in upload_fileobj
+    return self.upload_fileobj(Bucket=bucket, Key=key, Fileobj=fileobj)
+  File "/opt/pyenv/lib/python3.11/site-packages/boto3/s3/inject.py", line 61, in upload_fileobj
+    return self.upload_fileobj(Bucket=bucket, Key=key, Fileobj=fileobj)
+  File "/opt/pyenv/lib/python3.11/site-packages/boto3/s3/inject.py", line 61, in upload_fileobj
+    return self.upload_fileobj(Bucket=bucket, Key=key, Fileobj=fileobj)
+TimeoutError: upload exceeded 30s
+```
