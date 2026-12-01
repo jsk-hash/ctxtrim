@@ -53,7 +53,9 @@ class TestLauncherParsing(unittest.TestCase):
 
 class TestEndToEnd(unittest.TestCase):
     def test_current_interpreter_passes_and_report_is_deterministic(self):
-        py = sys.executable.replace("\\", "/")
+        # discover() stores realpaths (bin/python3 -> bin/python3.11 on CI),
+        # so identity is decided by realpath, never by the raw string
+        py = os.path.realpath(sys.executable).replace("\\", "/")
         out = subprocess.run(
             [sys.executable, os.path.join(_HERE, "..", "tools",
                                           "py_compat.py"), "--json"],
@@ -62,7 +64,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         report = json.loads(out.stdout)
         mine = [e for e in report["installed"]
-                if e["path"].replace("\\", "/") == py]
+                if os.path.realpath(e["path"]).replace("\\", "/") == py]
         self.assertEqual(len(mine), 1,
                          "current interpreter not discovered: %r" % report)
         self.assertEqual(mine[0]["status"], "ok")
