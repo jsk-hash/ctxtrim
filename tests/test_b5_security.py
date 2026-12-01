@@ -544,9 +544,16 @@ class TestJournalHead(_TempDir):
         # a value that starts with "-" is argparse's business (its own usage
         # error, exit 2) unless it is passed with "=" — then it is ours
         negative = "-1/" + "a" * 64
+        # space form: which layer rejects a leading-dash value is argparse
+        # version-dependent (<=3.13 argparse errors with exit 2; >=3.14 may
+        # pass it through, then our own validation answers 3). Either way it
+        # must be rejected loudly: non-empty stderr, empty stdout, no traceback.
         p = run_cli_raw(["verify", self.path, "--expect-head", negative])
-        self.assertEqual(p.returncode, 2)
+        self.assertIn(p.returncode, (2, 3))
+        self.assertNotEqual(p.stderr, b"")
         self.assertEqual(p.stdout, b"")
+        self.assertNotIn(b"Traceback", p.stderr)
+        # "=" form pins the value in every argparse version: ours (exit 3)
         p = run_cli_raw(["verify", self.path, "--expect-head=" + negative])
         self.assertEqual(p.returncode, 3)
         self.assertIn(b"--expect-head must be SEQ/HASH", p.stderr)

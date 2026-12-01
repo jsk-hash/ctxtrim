@@ -45,9 +45,12 @@ SRC_DIR = os.path.join(SRC_ROOT, "ctxtrim")
 PYPROJECT = os.path.join(ROOT, "pyproject.toml")
 
 # probed range: the declared floor plus the stable lines current at the
-# time of writing; keep the floor in sync with pyproject.toml
+# time of writing; keep the floor in sync with pyproject.toml.
+# The probed ceiling must track the current stable CPython line (3.14 since
+# Oct 2025): a runner that only has a newer interpreter than the probed
+# range would report the *current* interpreter as "extra"/undiscovered.
 FLOOR = (3, 9)
-PROBED = [(3, minor) for minor in range(9, 14)]
+PROBED = [(3, minor) for minor in range(9, 15)]
 
 SYNTAX_SNIPPET = (
     "import ast, sys\n"
@@ -136,15 +139,15 @@ def discover() -> List[Tuple[Tuple[int, int, int], str]]:
                     candidates.extend(_parse_launcher_output(out.stdout))
                     if candidates:
                         break
-    # PATH probing on every platform: well-known names, floor..3.13
+    # PATH probing on every platform: well-known names, floor..3.14
     names = ["python3", "python"] + [
-        "python3.%d" % minor for minor in range(FLOOR[1], 14)]
+        "python3.%d" % minor for minor in range(FLOOR[1], 15)]
     for name in names:
         path = shutil.which(name)
         if path:
             candidates.append(path)
     if os.name != "nt":                      # version-suffixed binaries
-        for minor in range(FLOOR[1], 14):
+        for minor in range(FLOOR[1], 15):
             path = shutil.which("python3.%d" % minor)
             if path:
                 candidates.append(path)

@@ -560,7 +560,7 @@ def _complement(ranges: Tuple[Tuple[int, int], ...]) -> Tuple[Tuple[int, int], .
 
 
 def _normalize(atoms: List[tuple]) -> Tuple[tuple, ...]:
-    """A set as canonical atoms: merged ranges, then its classes (\d is
+    r"""A set as canonical atoms: merged ranges, then its classes (\d is
     dropped when \w is present — it is contained in it)."""
     ranges = _merge_ranges([(atom[1], atom[2]) for atom in atoms if atom[0] == "r"])
     classes = {atom[0] for atom in atoms if atom[0] != "r"}
